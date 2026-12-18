@@ -93,6 +93,9 @@ pub struct Ppu {
     drawn: bool,
     /// NMI request edge handed to the CPU.
     pub nmi_edge: bool,
+    /// NMI requested by enabling it during vblank; the reference takes it one
+    /// instruction later than a vblank-start NMI.
+    pub nmi_delayed: bool,
     /// Rendered cropped XRGB8888 image of the last frame.
     pub frame: Vec<u32>,
     /// Scanline image: `LINES` rows of 256 resolved palette indices.
@@ -114,6 +117,8 @@ struct Raster {
     active: bool,
     /// Next tile to fetch; pixels of tile n are emitted at fetch n + 2.
     firsttile: i32,
+    /// Pixel where the next fetched tile, or the next backdrop span with rendering off, lands.
+    pline: usize,
     /// 16-bit pattern shift registers holding the two most recent tiles.
     pshift: [u32; 2],
     /// Attribute values of the last two tiles (low two bits: the earlier tile).
@@ -167,6 +172,7 @@ impl Ppu {
             dots: 0,
             drawn: false,
             nmi_edge: false,
+            nmi_delayed: false,
             frame: vec![0; WIDTH * HEIGHT],
             pixels: vec![0; 256 * LINES],
             emph_lines: [0; LINES],
@@ -175,6 +181,7 @@ impl Ppu {
                 armed_at: 0,
                 active: false,
                 firsttile: 0,
+                pline: 0,
                 pshift: [0; 2],
                 atlatch: 0,
                 tofix: false,
@@ -380,6 +387,7 @@ impl Ppu {
         r.armed_at = dots;
         r.active = true;
         r.firsttile = 0;
+        r.pline = 0;
         r.tofix = true;
         r.bg = [0xff; 256];
     }
@@ -393,7 +401,7 @@ impl Ppu {
         }
         let blank = !self.screen_on() && !self.sprite_on();
         if blank {
-            self.fill_range(firsttile, lasttile);
+            self.fill_backdrop(lasttile - firsttile);
         } else {
             self.render_tiles(firsttile, lasttile, cart);
         }
@@ -478,7 +486,7 @@ impl Ppu {
         let xo = self.x_offset as u32;
         let mut fetch_addr = self.refresh_addr;
         let vofs = (u32::from(self.ctrl & 0x10) << 8) | u32::from((fetch_addr >> 12) & 7);
-        let mut p = ((firsttile - 2).max(0) * 8) as usize;
+        let mut p = self.raster.pline;
         for x1 in firsttile..lasttile {
             if x1 >= 2 {
                 self.emit_pixels(p, xo);
@@ -487,6 +495,7 @@ impl Ppu {
             self.fetch_tile(&mut fetch_addr, vofs, cart);
         }
         self.refresh_addr = fetch_addr;
+        self.raster.pline = p;
         if firsttile <= 2 && lasttile > 2 && self.mask & 2 == 0 {
             self.raster.bg[..8].fill(self.pal[0] | BEHIND);
         }
@@ -500,16 +509,20 @@ impl Ppu {
         }
     }
 
-    /// Emit the 8 pixels of the oldest buffered tile at pixel offset `p`.
+    /// Emit the 8 pixels of the oldest buffered tile at pixel offset `p` (past the line: nothing).
     fn emit_pixels(&mut self, p: usize, xo: u32) {
+        let Some(dst) = self.raster.bg.get_mut(p..p + 8) else {
+            return;
+        };
         let lo = (self.raster.pshift[0] >> (8 - xo)) & 0xff;
         let hi = (self.raster.pshift[1] >> (8 - xo)) & 0xff;
         let atl = self.raster.atlatch;
-        for i in 0..8u32 {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let i = i as u32;
             let pattern = ((lo >> (7 - i)) & 1) | (((hi >> (7 - i)) & 1) << 1);
             let attr = if i + xo < 8 { atl & 3 } else { (atl >> 2) & 3 };
             let idx = ((u32::from(attr) << 2) | pattern) as usize;
-            self.raster.bg[p + i as usize] = self.pal[idx] | if idx & 3 == 0 { BEHIND } else { 0 };
+            *slot = self.pal[idx] | if idx & 3 == 0 { BEHIND } else { 0 };
         }
     }
 
@@ -537,12 +550,14 @@ impl Ppu {
         }
     }
 
-    /// Backdrop over the pixels covered by fetching tiles `firsttile..lasttile` with rendering off.
-    fn fill_range(&mut self, firsttile: i32, lasttile: i32) {
-        let start = ((firsttile - 2).max(0) * 8) as usize;
-        // The reference overruns into the next line here; that line is always redrawn in full.
-        let end = (start + (lasttile - firsttile) as usize * 8).min(256);
+    /// Backdrop over the next `tiles` spans of 8 pixels with rendering off. The reference keeps
+    /// no fetch lookahead here, so the spans land 16 pixels short of the tile positions.
+    fn fill_backdrop(&mut self, tiles: i32) {
+        let start = self.raster.pline.min(256);
+        // The reference overruns into the next line, which is always redrawn in full.
+        let end = (start + tiles as usize * 8).min(256);
         self.raster.bg[start..end].fill(self.pal[0] | BEHIND);
+        self.raster.pline += tiles as usize * 8;
     }
 
     /// Vertical scroll increment at the end of a drawn line.
@@ -776,7 +791,7 @@ impl Ppu {
             0 => {
                 self.line_update(dots, cart);
                 if self.ctrl & 0x80 == 0 && v & 0x80 != 0 && self.status & 0x80 != 0 {
-                    self.nmi_edge = true;
+                    self.nmi_delayed = true;
                 }
                 self.ctrl = v;
                 self.temp_addr &= 0xf3ff;
@@ -965,6 +980,19 @@ mod tests {
                 "no tile 2 in the background"
             );
         }
+    }
+
+    #[test]
+    fn enabling_nmi_during_vblank_requests_a_delayed_nmi() {
+        let (mut ppu, mut cart) = ready();
+        ppu.advance(VB_SET, &cart);
+        ppu.write(0x2000, 0x80, VB_SET + 1, &mut cart);
+        assert!(ppu.nmi_delayed);
+        assert!(!ppu.nmi_edge, "not the vblank-start edge");
+        // Enabling it with no vblank flag pending requests nothing.
+        let (mut ppu, mut cart) = ready();
+        ppu.write(0x2000, 0x80, 10, &mut cart);
+        assert!(!ppu.nmi_delayed && !ppu.nmi_edge);
     }
 
     #[test]

@@ -403,6 +403,7 @@ impl Apu {
                     self.dmc_size = 0;
                 }
                 self.dmc_irq = false;
+                self.schedule();
             }
             0x4010 => {
                 self.dmc_format = val;

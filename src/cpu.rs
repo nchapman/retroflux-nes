@@ -67,6 +67,8 @@ pub struct Cpu {
     pub(crate) hook_ts: u64,
     /// Edge-triggered NMI request from the PPU.
     pub nmi_pending: bool,
+    /// NMI requested by enabling it during vblank: one more instruction runs first.
+    pub nmi_delayed: bool,
     /// Level-sensitive IRQ line (APU frame counter and mapper).
     pub irq_line: bool,
     reset_pending: bool,
@@ -92,6 +94,7 @@ impl Cpu {
             ts: 0,
             hook_ts: 0,
             nmi_pending: false,
+            nmi_delayed: false,
             irq_line: false,
             reset_pending: true,
             jammed: false,
@@ -142,15 +145,21 @@ impl Cpu {
             self.pc = lo | (hi << 8);
             self.p = I;
             self.jammed = false;
+            // The reference's reset replaces every pending interrupt request.
+            self.nmi_pending = false;
+            self.nmi_delayed = false;
             self.reset_pending = false;
             return (self.ts - start) as u32;
         }
-        if !self.jammed && self.nmi_pending {
+        if self.nmi_delayed {
+            // Converted to a plain NMI request; the instruction still executes.
+            self.nmi_delayed = false;
+            self.nmi_pending = true;
+        } else if !self.jammed && self.nmi_pending {
             self.nmi_pending = false;
             self.interrupt(bus, 0xfffa);
             return (self.ts - start) as u32;
-        }
-        if !self.jammed && self.irq_line && self.p & I == 0 {
+        } else if !self.jammed && self.irq_line && self.p & I == 0 {
             self.interrupt(bus, 0xfffe);
             return (self.ts - start) as u32;
         }
@@ -1126,6 +1135,32 @@ mod tests {
         bus.ram[0x8100] = 0xff;
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, 0x1234);
+    }
+
+    #[test]
+    fn delayed_nmi_lets_one_instruction_run_first() {
+        let (mut cpu, mut bus) = boot(&[0xea, 0xea]);
+        bus.ram[0xfffa] = 0x00;
+        bus.ram[0xfffb] = 0x90;
+        cpu.nmi_delayed = true;
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.pc, 0x8001, "the instruction executes");
+        assert!(!cpu.nmi_delayed && cpu.nmi_pending, "now a plain request");
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(cpu.pc, 0x9000);
+    }
+
+    #[test]
+    fn reset_discards_a_delayed_nmi() {
+        let (mut cpu, mut bus) = boot(&[0xea, 0xea]);
+        bus.ram[0xfffa] = 0x00;
+        bus.ram[0xfffb] = 0x90;
+        cpu.nmi_delayed = true;
+        cpu.nmi_pending = true;
+        cpu.reset();
+        cpu.step(&mut bus);
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.pc, 0x8001, "the NOP runs instead of an NMI");
     }
 
     #[test]

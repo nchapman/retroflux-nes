@@ -22,37 +22,38 @@ pub const SAMPLE_RATE: usize = 48_000;
 /// Dots in a full frame (one less on odd frames).
 const FRAME_DOTS: u64 = 89_342;
 
-/// Standard controller serial state for one port.
+/// Both controller ports behind `$4016`/`$4017`, sharing one strobe.
+///
+/// The reference does not latch a shifting register: each read indexes the live
+/// pad byte by a per-port counter that only a strobe falling edge restarts, so a
+/// pad sampled after the strobe write is still seen by the following reads.
 #[derive(Clone, Debug, Default)]
-struct Controller {
-    shift: u8,
-    latch: u8,
+struct Ports {
+    /// Last value written to `$4016` bit 0.
     strobe: bool,
+    /// Reads since the strobe's last falling edge, per port (wrapping like the
+    /// reference's `uint8_t` counters).
+    readbit: [u8; 2],
 }
 
-impl Controller {
-    fn write(&mut self, v: u8, pad: u8) {
-        if v & 1 != 0 {
-            self.strobe = true;
-            self.latch = pad;
-            self.shift = pad;
-        } else {
-            if self.strobe {
-                self.latch = pad;
-                self.shift = pad;
-            }
-            self.strobe = false;
+impl Ports {
+    /// Handle a `$4016` write: a 1→0 strobe edge restarts both ports' counters.
+    fn write(&mut self, value: u8) {
+        let on = value & 1 != 0;
+        if self.strobe && !on {
+            self.readbit = [0; 2];
         }
+        self.strobe = on;
     }
 
-    fn read(&mut self) -> u8 {
-        if self.strobe {
-            return self.latch & 1;
-        }
-        let bit = self.shift & 1;
-        self.shift >>= 1;
-        self.shift |= 0x80;
-        bit
+    /// Read one controller bit from `port`: the live pad's bits 0-7 in serial
+    /// order, then 1s (the reference's behavior with no four-score connected), with
+    /// the open-bus top bits.
+    fn read(&mut self, port: usize, pad: u8, open_bus: u8) -> u8 {
+        let n = self.readbit[port];
+        let bit = if n < 8 { (pad >> n) & 1 } else { 1 };
+        self.readbit[port] = n.wrapping_add(1);
+        bit | (open_bus & 0xc0)
     }
 }
 
@@ -63,7 +64,7 @@ pub struct Machine {
     ppu: Ppu,
     cart: Cartridge,
     ram: [u8; 2048],
-    controllers: [Controller; 2],
+    ports: Ports,
     /// CPU data-bus latch: the last byte read (the reference's open bus).
     open_bus: u8,
     pad: [u8; 2],
@@ -91,7 +92,7 @@ impl Machine {
             ppu: Ppu::power(),
             cart,
             ram,
-            controllers: [Controller::default(), Controller::default()],
+            ports: Ports::default(),
             open_bus: 0,
             pad: [0, 0],
             total_dots: 0,
@@ -144,6 +145,8 @@ impl Machine {
         while !self.frame_done {
             self.cpu.nmi_pending |= self.ppu.nmi_edge;
             self.ppu.nmi_edge = false;
+            self.cpu.nmi_delayed |= self.ppu.nmi_delayed;
+            self.ppu.nmi_delayed = false;
             self.cpu.irq_line = self.apu.irq();
             self.step_cpu();
             guard += 1;
@@ -170,7 +173,7 @@ impl Machine {
             ppu: &mut self.ppu,
             apu: &mut self.apu,
             cart: &mut self.cart,
-            controllers: &mut self.controllers,
+            ports: &mut self.ports,
             open_bus: &mut self.open_bus,
             pad: &self.pad,
             oam_dma: &mut self.oam_dma,
@@ -196,7 +199,7 @@ impl Machine {
             ppu: &mut self.ppu,
             apu: &mut self.apu,
             cart: &mut self.cart,
-            controllers: &mut self.controllers,
+            ports: &mut self.ports,
             open_bus: &mut self.open_bus,
             pad: &self.pad,
             oam_dma: &mut self.oam_dma,
@@ -240,7 +243,7 @@ struct BusView<'a> {
     ppu: &'a mut Ppu,
     apu: &'a mut Apu,
     cart: &'a mut Cartridge,
-    controllers: &'a mut [Controller; 2],
+    ports: &'a mut Ports,
     open_bus: &'a mut u8,
     pad: &'a [u8; 2],
     oam_dma: &'a mut Option<u8>,
@@ -263,7 +266,7 @@ impl Bus for BusView<'_> {
             0x2000..=0x3fff => self.ppu.read(addr, self.dots(ts), self.cart),
             0x4016 | 0x4017 => {
                 let port = (addr & 1) as usize;
-                self.controllers[port].read() | (*self.open_bus & 0xc0)
+                self.ports.read(port, self.pad[port], *self.open_bus)
             }
             0x4015 => self.apu.status(),
             0x4000..=0x4017 => *self.open_bus,
@@ -279,10 +282,7 @@ impl Bus for BusView<'_> {
             0x0000..=0x1fff => self.ram[(addr & 0x7ff) as usize] = value,
             0x2000..=0x3fff => self.ppu.write(addr, value, self.dots(ts), self.cart),
             0x4014 => *self.oam_dma = Some(value),
-            0x4016 => {
-                self.controllers[0].write(value, self.pad[0]);
-                self.controllers[1].write(value, self.pad[1]);
-            }
+            0x4016 => self.ports.write(value),
             0x4000..=0x4013 | 0x4015 | 0x4017 => {
                 let per_ts = (ts - self.frame_end_ts) as u32;
                 let dma = self
@@ -299,5 +299,48 @@ impl Bus for BusView<'_> {
         let cart = &self.cart;
         self.apu
             .sound_tick(cycles, per_ts, &mut |a| cart.cpu_read(a))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: u8 = 0x01;
+
+    #[test]
+    fn reads_see_the_pad_sampled_after_the_strobe_fell() {
+        let mut ports = Ports::default();
+        ports.write(1);
+        ports.write(0);
+        // The host samples input at the frame start, after that strobe write.
+        assert_eq!(ports.read(0, A, 0x40), 0x41);
+        assert_eq!(ports.read(0, A, 0x40), 0x40);
+    }
+
+    #[test]
+    fn strobe_falling_edge_restarts_both_counters() {
+        let mut ports = Ports::default();
+        for _ in 0..3 {
+            ports.read(0, 0, 0);
+        }
+        ports.read(1, 0, 0);
+        // Rewriting 0 while already off leaves the counters alone.
+        ports.write(0);
+        assert_eq!(ports.read(0, A, 0), 0, "still past bit 0");
+        ports.write(1);
+        ports.write(0);
+        assert_eq!(ports.read(0, A, 0), 1, "port 1 restarts at bit 0");
+        assert_eq!(ports.read(1, A, 0), 1, "port 2 restarts too");
+    }
+
+    #[test]
+    fn reads_past_eight_report_1() {
+        let mut ports = Ports::default();
+        for _ in 0..8 {
+            ports.read(0, 0, 0);
+        }
+        assert_eq!(ports.read(0, 0, 0x40), 0x41);
+        assert_eq!(ports.read(0, 0, 0x40), 0x41);
     }
 }

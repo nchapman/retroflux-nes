@@ -168,6 +168,7 @@ impl Machine {
     }
 
     fn step_cpu(&mut self) {
+        // Inline (not `bus()`) so the CPU stays borrowable alongside the devices.
         let mut bus = BusView {
             ram: &mut self.ram,
             ppu: &mut self.ppu,
@@ -190,11 +191,10 @@ impl Machine {
         self.advance_ppu(self.cpu.ts);
     }
 
-    /// OAM DMA: 256 alternating read/write cycles through `$2004`.
-    fn run_oam_dma(&mut self, page: u8) {
-        let base = (page as u16) << 8;
-        let start = self.cpu.ts;
-        let mut bus = BusView {
+    /// Borrowed bus view over every device the CPU can reach, for callers
+    /// that drive the bus themselves.
+    fn bus(&mut self) -> BusView<'_> {
+        BusView {
             ram: &mut self.ram,
             ppu: &mut self.ppu,
             apu: &mut self.apu,
@@ -206,7 +206,14 @@ impl Machine {
             apu_dma: &mut self.apu_dma,
             total_dots: self.total_dots,
             frame_end_ts: self.frame_end_ts,
-        };
+        }
+    }
+
+    /// OAM DMA: 256 alternating read/write cycles through `$2004`.
+    fn run_oam_dma(&mut self, page: u8) {
+        let base = (page as u16) << 8;
+        let start = self.cpu.ts;
+        let mut bus = self.bus();
         for i in 0..256u16 {
             let ts = start + 1 + u64::from(i) * 2;
             let v = bus.read(base.wrapping_add(i), ts);
@@ -290,7 +297,13 @@ impl Bus for BusView<'_> {
                     .write(addr, value, per_ts, &mut |a| self.cart.cpu_read(a));
                 *self.apu_dma += dma;
             }
-            _ => self.cart.cpu_write(addr, value),
+            _ => {
+                if self.cart.write_catches_up(addr) {
+                    let dots = self.dots(ts);
+                    self.ppu.line_update(dots, self.cart);
+                }
+                self.cart.cpu_write(addr, value);
+            }
         }
     }
 
@@ -305,8 +318,100 @@ impl Bus for BusView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rom::{Rom, parse};
+    use crate::tables::PALETTE;
 
     const A: u8 = 0x01;
+
+    /// CNROM image whose two CHR banks draw tile 1 in colours 1 and 2.
+    fn cnrom_rom() -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 2;
+        v[5] = 2;
+        v[6] = 3 << 4;
+        let prg = 2 * 16 * 1024;
+        v.resize(16 + prg + 2 * 8 * 1024, 0);
+        for (bank, (lo, hi)) in [(0xffu8, 0x00u8), (0x00, 0xff)].into_iter().enumerate() {
+            let tile = 16 + prg + bank * 8 * 1024 + 16;
+            v[tile..tile + 8].fill(lo);
+            v[tile + 8..tile + 16].fill(hi);
+        }
+        parse(&v).unwrap()
+    }
+
+    /// AxROM image with CHR RAM.
+    fn axrom_rom() -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 4;
+        v[6] = 7 << 4;
+        v.resize(16 + 4 * 16 * 1024, 0);
+        parse(&v).unwrap()
+    }
+
+    /// Machine past its warm-up with the backdrop and colours 1 and 2 set and
+    /// the background on, run to visible line 10 dot 104.
+    fn mid_line(m: &mut Machine) {
+        while m.ppu.advance(u32::MAX, &m.cart) && m.ppu.ppudead != 0 {}
+        m.ppu.pal[0] = 0x0f;
+        m.ppu.pal[1] = 0x16;
+        m.ppu.pal[2] = 0x2a;
+        m.bus().write(0x2001, 0x0a, 0);
+        m.advance_ppu(3672);
+        assert_eq!(m.ppu.dot_in_line(), 104);
+    }
+
+    fn line_10(m: &Machine) -> &[u32] {
+        &m.ppu.frame[2 * 256..3 * 256]
+    }
+
+    #[test]
+    fn cnrom_bank_write_keeps_the_reached_tiles_on_the_old_bank() {
+        let mut m = Machine::new(&cnrom_rom()).unwrap();
+        m.ppu.vram[..0x3c0].fill(1);
+        mid_line(&mut m);
+        // Tiles 0..=14 are reached: they keep bank 0, the rest switch to bank 1.
+        m.bus().write(0x8000, 1, 3672);
+        m.bus().write(0x6000, 0, 3672);
+        m.advance_ppu(FRAME_DOTS / 3 + 1);
+        let row = line_10(&m);
+        assert!(
+            row[..120].iter().all(|&c| c == PALETTE[0x16]),
+            "tiles reached before the switch keep the old bank"
+        );
+        assert!(
+            row[120..].iter().all(|&c| c == PALETTE[0x2a]),
+            "a work RAM write neither latches nor flushes"
+        );
+    }
+
+    #[test]
+    fn axrom_mirror_write_keeps_the_reached_tiles_on_the_old_nametable() {
+        let mut m = Machine::new(&axrom_rom()).unwrap();
+        for a in 0..0x2000 {
+            m.cart.ppu_write(a, 0);
+        }
+        for row in 0..8 {
+            m.cart.ppu_write(0x10 + row, 0xff);
+            m.cart.ppu_write(0x28 + row, 0xff);
+        }
+        m.ppu.vram[..0x3c0].fill(1);
+        m.ppu.vram[0x400..0x7c0].fill(2);
+        mid_line(&mut m);
+        // AxROM latches from `$4020`: bit 4 picks single-screen nametable 1.
+        m.bus().write(0x6000, 0x10, 3672);
+        m.advance_ppu(FRAME_DOTS / 3 + 1);
+        let row = line_10(&m);
+        assert!(
+            row[..120].iter().all(|&c| c == PALETTE[0x16]),
+            "tiles reached before the switch keep the old nametable"
+        );
+        assert!(
+            row[120..].iter().all(|&c| c == PALETTE[0x2a]),
+            "the rest come from the newly selected nametable"
+        );
+    }
 
     #[test]
     fn reads_see_the_pad_sampled_after_the_strobe_fell() {

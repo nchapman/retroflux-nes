@@ -108,10 +108,8 @@ pub struct Ppu {
 /// Progressive scanline renderer: the current line is drawn in tile-sized chunks.
 #[derive(Clone, Debug)]
 struct Raster {
-    /// Scanline being drawn; `LINES` is the spare line used during vblank.
-    line: usize,
-    /// Frame dot at which the line was armed (negative when armed in the previous frame);
-    /// a register access draws up to `dots - armed_at`.
+    /// Frame dot at which the line was armed (dot 325 of the previous line, or of
+    /// the pre-render line); a register access draws up to `dots - armed_at`.
     armed_at: i32,
     /// Whether register accesses draw; cleared once the line is finished, set when armed.
     active: bool,
@@ -177,7 +175,6 @@ impl Ppu {
             pixels: vec![0; 256 * LINES],
             emph_lines: [0; LINES],
             raster: Raster {
-                line: LINES,
                 armed_at: 0,
                 active: false,
                 firsttile: 0,
@@ -338,7 +335,7 @@ impl Ppu {
         }
         self.raster.numsprites = 0;
         self.raster.spork = false;
-        self.arm(0, ADDR_RELOAD as i32);
+        self.arm(ADDR_RELOAD as i32);
     }
 
     fn fire_line_event(&mut self, cart: &Cartridge) {
@@ -353,7 +350,6 @@ impl Ppu {
     }
 
     fn end_frame(&mut self) {
-        let end = self.frame_dots();
         if self.ppudead != 0 {
             // Warm-up: the reference fills the whole image with the plain backdrop colour.
             self.frame.fill(PALETTE[0]);
@@ -362,28 +358,36 @@ impl Ppu {
             self.convert();
             self.drawn = true;
             self.kook ^= 1;
-            if self.raster.line == LINES {
-                // The spare line stays armed into the next frame: 16 dots before its origin.
-                self.raster.armed_at -= end as i32;
-            }
         }
         self.dots = 0;
     }
 
     // ----- progressive line drawing -----------------------------------------
 
-    /// Bring the current line up to date at frame dot `dots` (a register access).
-    fn line_update(&mut self, dots: u32, cart: &Cartridge) {
+    /// Bring the current scanline up to `dots` (frame dot): tiles the CPU has
+    /// already reached are rendered with the state before the pending change.
+    pub(crate) fn line_update(&mut self, dots: u32, cart: &Cartridge) {
         if self.raster.active {
             let lastpixel = dots as i32 - self.raster.armed_at;
             self.refresh_line(lastpixel, cart);
         }
     }
 
-    /// Arm the renderer for scanline `line` at frame dot `dots`.
-    fn arm(&mut self, line: usize, dots: i32) {
+    /// Tiles of the current scanline already rendered.
+    #[cfg(test)]
+    pub(crate) fn tiles_drawn(&self) -> i32 {
+        self.raster.firsttile
+    }
+
+    /// Dot within the current scanline (0-340).
+    #[cfg(test)]
+    pub(crate) fn dot_in_line(&self) -> u32 {
+        self.dots % 341
+    }
+
+    /// Arm the renderer for a scanline at frame dot `dots`.
+    fn arm(&mut self, dots: i32) {
         let r = &mut self.raster;
-        r.line = line;
         r.armed_at = dots;
         r.active = true;
         r.firsttile = 0;
@@ -431,6 +435,12 @@ impl Ppu {
     /// Dot 256 of visible line `n`: finish the line, composite sprites and fetch the next line's.
     fn finish_line(&mut self, n: usize, cart: &Cartridge) {
         self.refresh_line(LINE_END, cart);
+        // The reference's line end also advances the scroll when the last catch-up
+        // had already drawn every tile before the fix-up point.
+        if self.raster.tofix {
+            self.fixit1();
+            self.raster.tofix = false;
+        }
         self.raster.active = false;
         if self.sprite_on() {
             self.copy_sprites();
@@ -443,11 +453,14 @@ impl Ppu {
     }
 
     /// Dot 325 of visible line `n`: build the next line's sprite pixels and arm its renderer.
+    /// Nothing is armed after the last line: the reference keeps no line pending through vblank.
     fn advance_line(&mut self, n: usize) {
         if self.sprite_on() {
             self.build_sprite_line();
         }
-        self.arm(n + 1, self.dots as i32);
+        if n + 1 < LINES {
+            self.arm(self.dots as i32);
+        }
     }
 
     /// Resolve the line's pixels to palette indices with the greyscale and emphasis category bits.
@@ -1057,6 +1070,68 @@ mod tests {
         assert!(row(&ppu, 1).iter().all(|&c| c == PALETTE[0x16]));
         assert!(row(&ppu, 3)[..128].iter().all(|&c| c == PALETTE[0x2a]));
         assert!(row(&ppu, 3)[128..].iter().all(|&c| c == PALETTE[0x16]));
+    }
+
+    #[test]
+    fn vblank_accesses_do_not_touch_the_pending_tile_data() {
+        let (mut ppu, mut cart) = ready();
+        fill_tile(&mut cart, 0, 1, 1);
+        fill_tile(&mut cart, 0, 2, 2);
+        ppu.vram[..0x3c0].fill(1);
+        ppu.vram[0x400..0x7c0].fill(1);
+        // The two tiles fetched past the right edge of scanline 239 (row 29,
+        // wrapped into the next nametable) are what a later partial render starts from.
+        ppu.vram[0x3a0..0x3a2].fill(2);
+        ppu.vram[0x7a0..0x7a2].fill(2);
+        ppu.write(0x2001, 0x0e, 0, &mut cart);
+        ppu.advance(FRAME_DOTS, &cart);
+        // The background goes off for the vblank and the start of the next frame.
+        ppu.write(0x2001, 0x00, 100, &mut cart);
+        let on = ppu.line_dot(10, 96);
+        ppu.advance(on, &cart);
+        ppu.write(0x2001, 0x0e, on, &mut cart);
+        let later = ppu.line_dot(10, 150);
+        ppu.advance(later, &cart);
+        ppu.write(0x2000, 0x00, later, &mut cart);
+        ppu.advance(FRAME_DOTS, &cart);
+        // The first access drew 14 tiles of backdrop while the background was
+        // off (x 0..=111). Tiles 12 and 13 (x 112..=127) emit the data loaded by
+        // scanline 239's last fetches, tile 2; the rest is fetched fresh from
+        // the address the line ended at, the next nametable's row 0: tile 1.
+        assert!(row(&ppu, 2)[96..112].iter().all(|&c| c == PALETTE[0x0f]));
+        assert!(row(&ppu, 2)[112..128].iter().all(|&c| c == PALETTE[0x2a]));
+        assert!(row(&ppu, 2)[128..150].iter().all(|&c| c == PALETTE[0x16]));
+    }
+
+    #[test]
+    fn line_end_advances_the_scroll_even_when_nothing_is_left_to_draw() {
+        let (mut ppu, mut cart) = ready();
+        // Tile 1: rows 0..=6 colour 1, row 7 colour 2, so a missing fine-Y step shows.
+        for row in 0..7 {
+            cart.ppu_write(0x10 + row, 0xff);
+            cart.ppu_write(0x18 + row, 0x00);
+        }
+        cart.ppu_write(0x17, 0x00);
+        cart.ppu_write(0x1f, 0xff);
+        fill_tile(&mut cart, 0, 2, 1);
+        ppu.vram[..0x3c0].fill(1);
+        // Sprite 0 sits at x 248 on scanline 10: a $2002 read near the line's end
+        // catches the line up with a tile of hit lookahead, which reaches the end.
+        ppu.oam[..4].copy_from_slice(&[0x09, 2, 0, 0xf8]);
+        ppu.write(0x2000, 0x00, 0, &mut cart);
+        ppu.write(0x2005, 0x00, 0, &mut cart);
+        ppu.write(0x2005, 0x04, 0, &mut cart);
+        ppu.write(0x2001, 0x1a, 0, &mut cart);
+        let d = ppu.line_dot(10, 251);
+        ppu.advance(d, &cart);
+        assert_eq!(ppu.tiles_drawn(), 0, "nothing drawn before the read");
+        ppu.read(0x2002, d, &cart);
+        assert_eq!(ppu.tiles_drawn(), 34, "the read drew the rest of the line");
+        ppu.advance(FRAME_DOTS, &cart);
+        // Scanline 10 shows row 6 of the tile and scanline 11 row 7: the line
+        // end still advanced the fine-Y scroll although it had nothing left to draw.
+        assert!(row(&ppu, 2)[..248].iter().all(|&c| c == PALETTE[0x16]));
+        assert!(row(&ppu, 3)[..248].iter().all(|&c| c == PALETTE[0x2a]));
     }
 
     #[test]

@@ -52,6 +52,8 @@ pub enum RomError {
     Truncated,
     /// The PRG ROM size is zero or not a power-of-two multiple of 16 KiB.
     BadPrgSize,
+    /// The CHR ROM size is not a multiple of 8 KiB.
+    BadChrSize,
     /// The mapper is not implemented by this machine.
     UnsupportedMapper(u16),
 }
@@ -63,6 +65,7 @@ impl std::fmt::Display for RomError {
             Self::BadMagic => write!(f, "missing NES\\x1a signature"),
             Self::Truncated => write!(f, "declared ROM sizes exceed the file"),
             Self::BadPrgSize => write!(f, "invalid PRG ROM size"),
+            Self::BadChrSize => write!(f, "invalid CHR ROM size"),
             Self::UnsupportedMapper(m) => write!(f, "mapper {m} is not supported"),
         }
     }

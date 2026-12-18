@@ -910,7 +910,12 @@ mod tests {
         v[..4].copy_from_slice(b"NES\x1a");
         v[4] = 1;
         v.resize(16 + 16 * 1024, 0);
-        Cartridge::new(&parse(&v).unwrap()).unwrap()
+        let mut cart = Cartridge::new(&parse(&v).unwrap()).unwrap();
+        // Blank both pattern tables: tests only fill the tiles they draw.
+        for a in 0..0x2000u32 {
+            cart.ppu_write(a as u16, 0);
+        }
+        cart
     }
 
     /// Make every pixel of tile `t` in pattern table `table` colour `pattern`.

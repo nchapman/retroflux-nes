@@ -31,6 +31,8 @@ const VB_SET: u32 = 341;
 const NMI_DOT: u32 = 353;
 /// Status bits are cleared (pre-render line).
 const VB_CLEAR: u32 = 7161;
+/// Mapper scanline hook on the pre-render line (the reference's hblank IRQ hook).
+const PRERENDER_HOOK: u32 = VB_CLEAR + 256;
 /// Refresh address reloaded and scanline 0 rendering armed.
 const ADDR_RELOAD: u32 = 7486;
 /// Scanline 0 begins (one dot earlier on odd frames).
@@ -39,6 +41,8 @@ const VIS_START: u32 = 7502;
 // Dots within a visible scanline.
 const RENDER_DOT: u32 = 256;
 const HRELOAD_DOT: u32 = 262;
+/// Mapper scanline hook (the reference's hblank IRQ hook), ten dots after the line end.
+const IRQ_DOT: u32 = 266;
 const ARM_DOT: u32 = 325;
 
 /// `lastpixel` passed when the rest of the line is drawn at `RENDER_DOT`.
@@ -111,6 +115,9 @@ struct Raster {
     /// Frame dot at which the line was armed (dot 325 of the previous line, or of
     /// the pre-render line); a register access draws up to `dots - armed_at`.
     armed_at: i32,
+    /// Whether the scanline hook at this line's `IRQ_DOT` fires, decided at the
+    /// line end like the reference.
+    hook_pending: bool,
     /// Whether register accesses draw; cleared once the line is finished, set when armed.
     active: bool,
     /// Next tile to fetch; pixels of tile n are emitted at fetch n + 2.
@@ -176,6 +183,7 @@ impl Ppu {
             emph_lines: [0; LINES],
             raster: Raster {
                 armed_at: 0,
+                hook_pending: false,
                 active: false,
                 firsttile: 0,
                 pline: 0,
@@ -256,8 +264,10 @@ impl Ppu {
 
     // ----- frame timing ---------------------------------------------------
 
-    /// Run the PPU to frame dot `target` (clamped to the frame end); true when the frame ended.
-    pub fn advance(&mut self, target: u32, cart: &Cartridge) -> bool {
+    /// Run the PPU to frame dot `target` (clamped to the frame end); true when
+    /// the frame ended. The cartridge's scanline hook fires where the reference
+    /// calls its hblank IRQ hook.
+    pub fn advance(&mut self, target: u32, cart: &mut Cartridge) -> bool {
         let end = self.frame_dots();
         let target = target.min(end);
         if self.ppudead != 0 {
@@ -288,7 +298,7 @@ impl Ppu {
         let d = self.dots;
         let base = self.vis_base();
         let mut next = self.frame_dots();
-        for ev in [VB_SET, NMI_DOT, VB_CLEAR, ADDR_RELOAD, base] {
+        for ev in [VB_SET, NMI_DOT, VB_CLEAR, PRERENDER_HOOK, ADDR_RELOAD, base] {
             if ev > d {
                 next = next.min(ev);
             }
@@ -299,6 +309,8 @@ impl Ppu {
             (n, RENDER_DOT)
         } else if off < HRELOAD_DOT {
             (n, HRELOAD_DOT)
+        } else if off < IRQ_DOT {
+            (n, IRQ_DOT)
         } else if off < ARM_DOT {
             (n, ARM_DOT)
         } else {
@@ -310,7 +322,7 @@ impl Ppu {
         next
     }
 
-    fn fire_event(&mut self, cart: &Cartridge) {
+    fn fire_event(&mut self, cart: &mut Cartridge) {
         match self.dots {
             VB_SET => {
                 self.status |= 0x80;
@@ -323,9 +335,27 @@ impl Ppu {
                 }
             }
             VB_CLEAR => self.status &= 0x1f,
+            PRERENDER_HOOK => {
+                self.raster.hook_pending = self.hook_enabled();
+                self.fire_hook(cart);
+            }
             ADDR_RELOAD => self.start_visible(),
             _ => self.fire_line_event(cart),
         }
+    }
+
+    /// Whether the reference calls its hblank IRQ hook: rendering is on, and
+    /// not both pattern tables come from `$1000` (the A12 shortcut).
+    fn hook_enabled(&self) -> bool {
+        self.rendering() && self.ctrl & 0x38 != 0x18
+    }
+
+    /// Call the cartridge's scanline hook if the line earned one.
+    fn fire_hook(&mut self, cart: &mut Cartridge) {
+        if self.raster.hook_pending {
+            cart.scanline_hook();
+        }
+        self.raster.hook_pending = false;
     }
 
     /// Pre-render line: reload the refresh address and arm scanline 0.
@@ -338,12 +368,16 @@ impl Ppu {
         self.arm(ADDR_RELOAD as i32);
     }
 
-    fn fire_line_event(&mut self, cart: &Cartridge) {
+    fn fire_line_event(&mut self, cart: &mut Cartridge) {
         let rel = self.dots - self.vis_base();
         let n = (rel / DOTS_PER_LINE) as usize;
         match rel % DOTS_PER_LINE {
-            RENDER_DOT => self.finish_line(n, cart),
+            RENDER_DOT => {
+                self.raster.hook_pending = self.hook_enabled();
+                self.finish_line(n, cart);
+            }
             HRELOAD_DOT => self.reload_horizontal(),
+            IRQ_DOT => self.fire_hook(cart),
             ARM_DOT => self.advance_line(n),
             _ => {}
         }
@@ -946,9 +980,9 @@ mod tests {
     /// colour 1 of every palette set to distinct entries.
     fn ready() -> (Ppu, Cartridge) {
         let mut ppu = Ppu::power();
-        let cart = cart();
-        ppu.advance(FRAME_DOTS, &cart);
-        ppu.advance(FRAME_DOTS, &cart);
+        let mut cart = cart();
+        ppu.advance(FRAME_DOTS, &mut cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         ppu.pal[0] = 0x0f;
         ppu.pal[1] = 0x16;
         ppu.pal[2] = 0x2a;
@@ -970,11 +1004,11 @@ mod tests {
         ppu.write(0x2001, 0x0e, 0, &mut cart);
 
         ppu.write(0x2000, 0x00, 0, &mut cart);
-        ppu.advance(FRAME_DOTS, &cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         assert!(ppu.frame.iter().all(|&c| c == PALETTE[0x16]));
 
         ppu.write(0x2000, 0x10, 0, &mut cart);
-        ppu.advance(FRAME_DOTS, &cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         assert!(ppu.frame.iter().all(|&c| c == PALETTE[0x2a]));
     }
 
@@ -986,7 +1020,7 @@ mod tests {
         ppu.oam[..4].copy_from_slice(&[0x10, 2, 0, 0x20]);
         for (mask, shown) in [(0x08u8, false), (0x10, true), (0x18, true), (0x00, false)] {
             ppu.write(0x2001, mask, 0, &mut cart);
-            ppu.advance(FRAME_DOTS, &cart);
+            ppu.advance(FRAME_DOTS, &mut cart);
             assert_eq!(
                 row(&ppu, 10)[0x20] == PALETTE[0x20],
                 shown,
@@ -1003,7 +1037,7 @@ mod tests {
     #[test]
     fn enabling_nmi_during_vblank_requests_a_delayed_nmi() {
         let (mut ppu, mut cart) = ready();
-        ppu.advance(VB_SET, &cart);
+        ppu.advance(VB_SET, &mut cart);
         ppu.write(0x2000, 0x80, VB_SET + 1, &mut cart);
         assert!(ppu.nmi_delayed);
         assert!(!ppu.nmi_edge, "not the vblank-start edge");
@@ -1017,18 +1051,18 @@ mod tests {
     fn vblank_flag_and_nmi_fire_at_their_dots() {
         let (mut ppu, mut cart) = ready();
         ppu.write(0x2000, 0x80, 0, &mut cart);
-        ppu.advance(VB_SET - 1, &cart);
+        ppu.advance(VB_SET - 1, &mut cart);
         assert_eq!(ppu.status & 0x80, 0);
-        ppu.advance(VB_SET, &cart);
+        ppu.advance(VB_SET, &mut cart);
         assert_ne!(ppu.status & 0x80, 0);
         assert!(!ppu.nmi_edge);
-        ppu.advance(NMI_DOT - 1, &cart);
+        ppu.advance(NMI_DOT - 1, &mut cart);
         assert!(!ppu.nmi_edge);
-        ppu.advance(NMI_DOT, &cart);
+        ppu.advance(NMI_DOT, &mut cart);
         assert!(ppu.nmi_edge);
-        ppu.advance(VB_CLEAR - 1, &cart);
+        ppu.advance(VB_CLEAR - 1, &mut cart);
         assert_ne!(ppu.status & 0x80, 0);
-        ppu.advance(VB_CLEAR, &cart);
+        ppu.advance(VB_CLEAR, &mut cart);
         assert_eq!(ppu.status & 0x80, 0);
     }
 
@@ -1036,13 +1070,13 @@ mod tests {
     fn odd_frames_after_a_drawn_one_skip_a_dot() {
         let (mut ppu, mut cart) = ready();
         ppu.write(0x2001, 0x18, 0, &mut cart);
-        assert!(!ppu.advance(FRAME_DOTS - 1, &cart));
-        assert!(ppu.advance(FRAME_DOTS, &cart));
+        assert!(!ppu.advance(FRAME_DOTS - 1, &mut cart));
+        assert!(ppu.advance(FRAME_DOTS, &mut cart));
         assert_eq!(ppu.kook, 1);
-        assert!(ppu.advance(FRAME_DOTS - 1, &cart));
+        assert!(ppu.advance(FRAME_DOTS - 1, &mut cart));
         assert_eq!(ppu.kook, 0);
-        assert!(!ppu.advance(FRAME_DOTS - 1, &cart));
-        assert!(ppu.advance(FRAME_DOTS, &cart));
+        assert!(!ppu.advance(FRAME_DOTS - 1, &mut cart));
+        assert!(ppu.advance(FRAME_DOTS, &mut cart));
     }
 
     #[test]
@@ -1055,10 +1089,10 @@ mod tests {
         ppu.write(0x2000, 0x00, 0, &mut cart);
         ppu.write(0x2001, 0x0e, 0, &mut cart);
         let d = ppu.line_dot(10, 96);
-        ppu.advance(d, &cart);
+        ppu.advance(d, &mut cart);
         ppu.write(0x2006, 0x20, d, &mut cart);
         ppu.write(0x2006, 0x10, d, &mut cart);
-        ppu.advance(FRAME_DOTS, &cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         // Tiles 0..=13 were fetched before the write (pixels 0..=111); the
         // rest start at $2010: sixteen tiles of tile $20, then the coarse-X
         // wrap brings row 0's tile 1 back for the last two.
@@ -1084,16 +1118,16 @@ mod tests {
         ppu.vram[0x3a0..0x3a2].fill(2);
         ppu.vram[0x7a0..0x7a2].fill(2);
         ppu.write(0x2001, 0x0e, 0, &mut cart);
-        ppu.advance(FRAME_DOTS, &cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         // The background goes off for the vblank and the start of the next frame.
         ppu.write(0x2001, 0x00, 100, &mut cart);
         let on = ppu.line_dot(10, 96);
-        ppu.advance(on, &cart);
+        ppu.advance(on, &mut cart);
         ppu.write(0x2001, 0x0e, on, &mut cart);
         let later = ppu.line_dot(10, 150);
-        ppu.advance(later, &cart);
+        ppu.advance(later, &mut cart);
         ppu.write(0x2000, 0x00, later, &mut cart);
-        ppu.advance(FRAME_DOTS, &cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         // The first access drew 14 tiles of backdrop while the background was
         // off (x 0..=111). Tiles 12 and 13 (x 112..=127) emit the data loaded by
         // scanline 239's last fetches, tile 2; the rest is fetched fresh from
@@ -1123,11 +1157,11 @@ mod tests {
         ppu.write(0x2005, 0x04, 0, &mut cart);
         ppu.write(0x2001, 0x1a, 0, &mut cart);
         let d = ppu.line_dot(10, 251);
-        ppu.advance(d, &cart);
+        ppu.advance(d, &mut cart);
         assert_eq!(ppu.tiles_drawn(), 0, "nothing drawn before the read");
         ppu.read(0x2002, d, &cart);
         assert_eq!(ppu.tiles_drawn(), 34, "the read drew the rest of the line");
-        ppu.advance(FRAME_DOTS, &cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
         // Scanline 10 shows row 6 of the tile and scanline 11 row 7: the line
         // end still advanced the fine-Y scroll although it had nothing left to draw.
         assert!(row(&ppu, 2)[..248].iter().all(|&c| c == PALETTE[0x16]));
@@ -1146,7 +1180,7 @@ mod tests {
             let mut hits = Vec::new();
             for off in [31, 32, 33, 34] {
                 let d = ppu.line_dot(16, off);
-                ppu.advance(d, &cart);
+                ppu.advance(d, &mut cart);
                 hits.push(ppu.read(0x2002, d, &cart) & 0x40 != 0);
             }
             hits
@@ -1177,7 +1211,7 @@ mod tests {
             (0x1e, true, true),
         ] {
             ppu.write(0x2001, mask, 0, &mut cart);
-            ppu.advance(FRAME_DOTS, &cart);
+            ppu.advance(FRAME_DOTS, &mut cart);
             assert_eq!(
                 row(&ppu, 10)[4] == PALETTE[0x20],
                 sprite_shown,
@@ -1207,7 +1241,7 @@ mod tests {
         ppu.vram[0x2e] = 0x5a;
         ppu.write(0x2001, 0x0e, 0, &mut cart);
         let d = ppu.line_dot(10, 96);
-        ppu.advance(d, &cart);
+        ppu.advance(d, &mut cart);
         // Scanline 10 starts at $2020 (fine Y 2, coarse Y 1); the access draws
         // the line up to itself, 14 tiles, leaving the address at $202E. The
         // read returns the buffer, the next read the byte under $202E; each

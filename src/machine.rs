@@ -132,7 +132,7 @@ impl Machine {
     }
 
     fn advance_ppu(&mut self, ts: u64) {
-        if self.ppu.advance(self.dots(ts), &self.cart) {
+        if self.ppu.advance(self.dots(ts), &mut self.cart) {
             self.frame_done = true;
         }
     }
@@ -147,7 +147,7 @@ impl Machine {
             self.ppu.nmi_edge = false;
             self.cpu.nmi_delayed |= self.ppu.nmi_delayed;
             self.ppu.nmi_delayed = false;
-            self.cpu.irq_line = self.apu.irq();
+            self.cpu.irq_line = self.apu.irq() | self.cart.irq_level();
             self.step_cpu();
             guard += 1;
             if guard > 200_000 {
@@ -358,6 +358,47 @@ mod tests {
         parse(&v).unwrap()
     }
 
+    /// MMC3 image with CHR ROM (mapper 4, horizontal mirroring).
+    fn mmc3_rom() -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 2;
+        v[5] = 2;
+        v[6] = 0x40;
+        v.resize(16 + 2 * 16 * 1024 + 2 * 8 * 1024, 0);
+        parse(&v).unwrap()
+    }
+
+    /// MMC3 image with CHR ROM whose fixed last bank holds a program that
+    /// enables the scanline counter and rendering with control register `ctrl`
+    /// (the pattern table bits gate the hook), then idles with interrupts
+    /// enabled; the IRQ handler counts into `$00`.
+    fn mmc3_irq_rom(ctrl: u8) -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 2;
+        v[5] = 2;
+        v[6] = 0x40;
+        v.resize(16 + 2 * 16 * 1024 + 2 * 8 * 1024, 0);
+        let last = 16 + 2 * 16 * 1024 - 0x2000;
+        let code = [
+            0x78, 0xd8, 0xa2, 0x40, 0x8e, 0x17, 0x40, // SEI CLD LDX #$40 STX $4017
+            0xa9, 0x00, 0x85, 0x00, 0x8d, 0x00, 0xc0, 0x8d, 0x01,
+            0xe0, // LDA #0 STA $00 STA $C000 STA $E001
+            0xa9, ctrl, 0x8d, 0x00, 0x20, // LDA #ctrl STA $2000
+            0xa9, 0x18, 0x8d, 0x01, 0x20, // LDA #$18 STA $2001
+            0x58, // CLI
+            0x4c, 0x1c, 0xe0, // loop: JMP loop
+            0xe6, 0x00, 0x40, // irq: INC $00 RTI
+            0x40, // nmi: RTI
+        ];
+        v[last..last + code.len()].copy_from_slice(&code);
+        v[last + 0x1ffa..last + 0x1ffc].copy_from_slice(&[0x22, 0xe0]);
+        v[last + 0x1ffc..last + 0x1ffe].copy_from_slice(&[0x00, 0xe0]);
+        v[last + 0x1ffe..last + 0x2000].copy_from_slice(&[0x1f, 0xe0]);
+        parse(&v).unwrap()
+    }
+
     /// AxROM image with CHR RAM.
     fn axrom_rom() -> Rom {
         let mut v = vec![0u8; 16];
@@ -371,7 +412,7 @@ mod tests {
     /// Machine past its warm-up with the backdrop and colours 1 and 2 set and
     /// the background on, run to visible line 10 dot 104.
     fn mid_line(m: &mut Machine) {
-        while m.ppu.advance(u32::MAX, &m.cart) && m.ppu.ppudead != 0 {}
+        while m.ppu.advance(u32::MAX, &mut m.cart) && m.ppu.ppudead != 0 {}
         m.ppu.pal[0] = 0x0f;
         m.ppu.pal[1] = 0x16;
         m.ppu.pal[2] = 0x2a;
@@ -437,6 +478,84 @@ mod tests {
             m.ppu.tiles_drawn(),
             15,
             "nor does a bit that is not the fifth"
+        );
+    }
+
+    #[test]
+    fn mmc3_clocks_its_counter_at_the_reference_hooks() {
+        let mut m = Machine::new(&mmc3_rom()).unwrap();
+        while m.ppu.advance(u32::MAX, &mut m.cart) && m.ppu.ppudead != 0 {}
+        m.bus().write(0xc000, 2, 0);
+        m.bus().write(0xe001, 0, 0);
+        m.bus().write(0x2001, 0x18, 0);
+        // Pre-render line, 256 dots after the status clear: dot 7417.
+        m.advance_ppu(7416 / 3);
+        assert!(!m.cart.irq_level());
+        m.advance_ppu(2473);
+        assert!(!m.cart.irq_level(), "the first hook only reloads: 2");
+        // Visible line 0: dot 7502 + 266.
+        m.advance_ppu(2589);
+        assert!(!m.cart.irq_level(), "one dot short of the hook");
+        m.advance_ppu(2590);
+        assert!(!m.cart.irq_level(), "1");
+        // Line 1: dot 8109 exactly.
+        m.advance_ppu(2703);
+        assert!(m.cart.irq_level(), "the third hook reaches 0");
+    }
+
+    #[test]
+    fn mmc3_hooks_need_rendering_and_distinct_pattern_tables() {
+        let mut m = Machine::new(&mmc3_rom()).unwrap();
+        while m.ppu.advance(u32::MAX, &mut m.cart) && m.ppu.ppudead != 0 {}
+        m.bus().write(0xc000, 0, 0);
+        m.bus().write(0xe001, 0, 0);
+        // Rendering off: nothing clocks (through line 1, dot 7998).
+        m.advance_ppu(2666);
+        assert!(!m.cart.irq_level());
+        // Both pattern tables from $1000: still nothing past line 2's hook at 8444.
+        m.bus().write(0x2000, 0x18, 2666);
+        m.bus().write(0x2001, 0x18, 2666);
+        m.advance_ppu(2820);
+        assert!(!m.cart.irq_level());
+        // Line 3's hook, dot 8791, is the first to fire once the tables differ.
+        m.bus().write(0x2000, 0x08, 2820);
+        m.advance_ppu(2930);
+        assert!(!m.cart.irq_level(), "one dot short");
+        m.advance_ppu(2931);
+        assert!(m.cart.irq_level());
+    }
+
+    #[test]
+    fn mmc3_hook_gate_compares_bits_3_to_5_with_0x18_like_the_reference() {
+        // The reference suppresses the hook only when $2000 bits 3-5 equal $18:
+        // both pattern tables at $1000 with 8x8 sprites. 8x16 sprites read
+        // from both tables, so they keep the hook (and the hardware's A12 edge).
+        for (ctrl, fires) in [(0x08, true), (0x18, false), (0x38, true), (0x10, true)] {
+            let mut m = Machine::new(&mmc3_rom()).unwrap();
+            while m.ppu.advance(u32::MAX, &mut m.cart) && m.ppu.ppudead != 0 {}
+            m.bus().write(0xc000, 0, 0);
+            m.bus().write(0xe001, 0, 0);
+            m.bus().write(0x2000, ctrl, 0);
+            m.bus().write(0x2001, 0x18, 0);
+            m.advance_ppu(2473);
+            assert_eq!(m.cart.irq_level(), fires, "ctrl {ctrl:02x}");
+        }
+    }
+
+    #[test]
+    fn mmc3_irq_reaches_the_cpu_only_while_its_hook_fires() {
+        let mut m = Machine::new(&mmc3_irq_rom(0x08)).unwrap();
+        for _ in 0..4 {
+            m.run_frame();
+        }
+        assert!(m.ram[0] > 0, "the handler ran");
+        let mut m = Machine::new(&mmc3_irq_rom(0x18)).unwrap();
+        for _ in 0..4 {
+            m.run_frame();
+        }
+        assert_eq!(
+            m.ram[0], 0,
+            "both pattern tables at $1000 suppress the hook"
         );
     }
 

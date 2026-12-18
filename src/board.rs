@@ -22,6 +22,18 @@
 //! layout; the PRG bank register's bit 4 disables PRG RAM. Power-on (not reset)
 //! sets control to `$0C`: single-screen nametable 0, 8 KiB CHR bank 0, the first
 //! PRG bank at `$8000` and the last at `$C000`.
+//!
+//! MMC3 (mapper 4) keeps a bank select register and eight bank registers written
+//! through `$8000`/`$8001`: six 1 KiB CHR banks (two as 2 KiB pairs, swappable
+//! with the other four), an 8 KiB PRG bank at `$8000` or `$C000` with the
+//! opposite fixed to the second-last bank, and one at `$A000`; `$E000-$FFFF`
+//! always shows the last bank. `$A000` bit 0 picks horizontal or vertical
+//! mirroring. Its scanline counter (`$C000` reload value, `$C001` reload,
+//! `$E000`/`$E001` disable/enable) clocks where the reference calls its hblank
+//! IRQ hook: ten dots after the end of each rendered visible line (and 256 dots
+//! into the pre-render line), as long as rendering is on and the two pattern
+//! tables do not both come from `$1000`. Reset restores the registers; power-on
+//! and reset both start with the identity CHR layout and the header mirroring.
 
 use crate::rom::{Mirroring, Rom};
 
@@ -82,6 +94,52 @@ impl Mmc1 {
     }
 }
 
+/// MMC3 register state.
+#[derive(Clone, Debug)]
+struct Mmc3 {
+    /// Bank select register (`$8000`): register index, PRG mode bit 6, CHR mode bit 7.
+    cmd: u8,
+    /// The eight bank registers (`$8001` writes); power-on values.
+    regs: [u8; 8],
+    /// Last `$A000` write (bit 0 picks the mirroring) and `$A001` write.
+    a000: u8,
+    a001: u8,
+    /// Scanline counter and its reload value; whether a reload is pending.
+    count: u8,
+    latch: u8,
+    reload: bool,
+    /// Whether the counter raises the IRQ line, and whether it is raised.
+    irq_enable: bool,
+    irq: bool,
+}
+
+impl Mmc3 {
+    /// Register state after power-on, like the reference's.
+    const fn power() -> Self {
+        Self {
+            cmd: 0,
+            regs: [0, 2, 4, 5, 6, 7, 0, 1],
+            a000: 0,
+            a001: 0,
+            count: 0,
+            latch: 0,
+            reload: false,
+            irq_enable: false,
+            irq: false,
+        }
+    }
+
+    /// Registers a reset pulse restores (the mirroring latch, the pending
+    /// reload and the IRQ line stay).
+    const fn reset(&mut self) {
+        self.cmd = 0;
+        self.regs = [0, 2, 4, 5, 6, 7, 0, 1];
+        self.count = 0;
+        self.latch = 0;
+        self.irq_enable = false;
+    }
+}
+
 /// A loaded cartridge with its runtime mapper state.
 #[derive(Clone, Debug)]
 pub struct Cartridge {
@@ -92,12 +150,14 @@ pub struct Cartridge {
     mapper: u16,
     /// NES 2.0 submapper (zero for plain iNES).
     submapper: u8,
-    /// Mirroring fixed by the header; AxROM and MMC1 replace it at runtime.
+    /// Mirroring fixed by the header; AxROM, MMC1 and MMC3 replace it at runtime.
     header_mirroring: Mirroring,
     /// Bank latch written through UxROM, CNROM and AxROM.
     latch: usize,
     /// MMC1 registers; only read for mapper 1.
     mmc1: Mmc1,
+    /// MMC3 registers; only read for mapper 4.
+    mmc3: Mmc3,
     /// ROM and the CPU drive the bus together, so a latch write is the written
     /// value ANDed with the ROM byte it lands on (UxROM and CNROM, submapper 2).
     bus_conflicts: bool,
@@ -108,12 +168,12 @@ impl Cartridge {
     ///
     /// # Errors
     /// Returns [`crate::rom::RomError::UnsupportedMapper`] for any mapper other
-    /// than NROM (0), MMC1 (1), UxROM (2), CNROM (3) and AxROM (7),
+    /// than NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4) and AxROM (7),
     /// [`crate::rom::RomError::BadPrgSize`] for a `Rom` built by hand with
     /// empty or non-power-of-two PRG, and [`crate::rom::RomError::BadChrSize`]
     /// for CHR ROM that is not a multiple of 8 KiB.
     pub fn new(rom: &Rom) -> Result<Self, crate::rom::RomError> {
-        if !matches!(rom.mapper, 0 | 1 | 2 | 3 | 7) {
+        if !matches!(rom.mapper, 0 | 1 | 2 | 3 | 4 | 7) {
             return Err(crate::rom::RomError::UnsupportedMapper(rom.mapper));
         }
         if rom.prg.len() < 0x4000 || !rom.prg.len().is_power_of_two() {
@@ -123,8 +183,8 @@ impl Cartridge {
             return Err(crate::rom::RomError::BadChrSize);
         }
         let prg_ram = match rom.mapper {
-            // UxROM and CNROM always carry 8 KiB of work RAM; AxROM has none.
-            2 | 3 => 8 * 1024,
+            // UxROM, CNROM and MMC3 always carry 8 KiB of work RAM; AxROM has none.
+            2..=4 => 8 * 1024,
             7 => 0,
             // MMC1 takes the header's word in NES 2.0 (8-32 KiB), 8 KiB otherwise.
             1 if rom.nes2 => match rom.prg_ram {
@@ -158,14 +218,23 @@ impl Cartridge {
             header_mirroring: rom.mirroring,
             latch: 0,
             mmc1: Mmc1::power(),
+            // MMC3 starts on the header's mirroring: $A000 bit 0 set means horizontal.
+            mmc3: Mmc3 {
+                a000: u8::from(!matches!(rom.mirroring, Mirroring::Vertical)),
+                ..Mmc3::power()
+            },
             bus_conflicts: matches!(rom.mapper, 2 | 3) && rom.nes2 && rom.submapper == 2,
         })
     }
 
-    /// Reset the mapper state. No board here has any: the reference only
-    /// re-latches or re-registers on a power cycle, so it all persists across
-    /// reset.
-    pub fn reset(&mut self) {}
+    /// Reset the mapper state: MMC3 restores its registers (the reference
+    /// does so on a reset pulse); every other board only re-latches on a power
+    /// cycle, so its state persists across reset.
+    pub fn reset(&mut self) {
+        if self.mapper == 4 {
+            self.mmc3.reset();
+        }
+    }
 
     /// Whether a CPU write of `value` at CPU cycle `ts` changes the mapping.
     /// The reference's board sync flushes the current scanline before applying
@@ -174,9 +243,38 @@ impl Cartridge {
         match self.mapper {
             1 => addr >= 0x8000 && self.mmc1.syncs(value, ts),
             2 | 3 => addr >= 0x8000,
+            // MMC3 only re-syncs the PRG or CHR layout when the mode bits change.
+            4 => match addr & 0xe001 {
+                0x8000 => (value ^ self.mmc3.cmd) & 0xc0 != 0,
+                0x8001 | 0xa000 => true,
+                _ => false,
+            },
             7 => addr >= 0x4020,
             _ => false,
         }
+    }
+
+    /// The reference's hblank IRQ hook point on a rendered line: MMC3 clocks
+    /// its scanline counter here.
+    pub(crate) fn scanline_hook(&mut self) {
+        if self.mapper != 4 {
+            return;
+        }
+        let m = &mut self.mmc3;
+        if m.count == 0 || m.reload {
+            m.count = m.latch;
+            m.reload = false;
+        } else {
+            m.count -= 1;
+        }
+        if m.count == 0 && m.irq_enable {
+            m.irq = true;
+        }
+    }
+
+    /// Whether the cartridge holds the CPU's IRQ line low.
+    pub(crate) fn irq_level(&self) -> bool {
+        self.mapper == 4 && self.mmc3.irq
     }
 
     /// Whether a CPU read of `addr` reaches cartridge memory (unmapped reads are open bus).
@@ -205,6 +303,8 @@ impl Cartridge {
                 2 => Mirroring::Vertical,
                 _ => Mirroring::Horizontal,
             },
+            4 if self.mmc3.a000 & 1 != 0 => Mirroring::Horizontal,
+            4 => Mirroring::Vertical,
             _ => self.header_mirroring,
         }
     }
@@ -253,6 +353,49 @@ impl Cartridge {
         bank & (self.prg.len() >> 14).wrapping_sub(1) & 0x1f
     }
 
+    /// The 8 KiB PRG bank MMC3 shows at `addr` (`$8000-$FFFF`): the bank
+    /// register the bank select's PRG mode bit places there, the second-last
+    /// bank opposite it, and the last bank at `$E000`. Banks mask to the image.
+    fn mmc3_prg_bank(&self, addr: u16) -> usize {
+        let regs = &self.mmc3.regs;
+        let mode = self.mmc3.cmd & 0x40 != 0;
+        let bank = match (addr & 0xe000, mode) {
+            (0x8000, false) | (0xc000, true) => regs[6],
+            (0x8000, true) | (0xc000, false) => 0x7e,
+            (0xa000, _) => regs[7],
+            _ => 0x7f,
+        };
+        usize::from(bank & 0x7f) & (self.prg.len() >> 13).wrapping_sub(1) & 0x3f
+    }
+
+    /// The 1 KiB CHR bank MMC3 shows at PPU `addr` (`$0000-$1FFF`): bank
+    /// registers 0 and 1 each cover a 2 KiB pair, 2 to 5 single banks, and the
+    /// bank select's CHR mode bit swaps the pairs with the four singles.
+    fn mmc3_chr_bank(&self, addr: u16) -> usize {
+        let regs = self.mmc3.regs;
+        let swap = usize::from(self.mmc3.cmd & 0x80 != 0) << 12;
+        let bank = match (addr as usize ^ swap) & 0x1c00 {
+            0x0000 => regs[0] & !1,
+            0x0400 => regs[0] | 1,
+            0x0800 => regs[1] & !1,
+            0x0c00 => regs[1] | 1,
+            0x1000 => regs[2],
+            0x1400 => regs[3],
+            0x1800 => regs[4],
+            _ => regs[5],
+        };
+        usize::from(bank) & (self.chr_image().len() >> 10).wrapping_sub(1) & 0xff
+    }
+
+    /// The CHR image: ROM, or RAM when there is none.
+    fn chr_image(&self) -> &[u8] {
+        if self.chr.is_empty() {
+            &self.chr_ram
+        } else {
+            &self.chr
+        }
+    }
+
     /// Read from the CPU bus at `$6000-$FFFF`. Bank numbers wrap to the image
     /// size, so 16 KiB NROM and CNROM images mirror and AxROM banks mask to the
     /// latch bits that exist.
@@ -263,6 +406,7 @@ impl Cartridge {
         let half = (addr & 0x3fff) as usize;
         let index = match self.mapper {
             1 => self.mmc1_prg_bank(addr) * 0x4000 + half,
+            4 => self.mmc3_prg_bank(addr) * 0x2000 + (addr & 0x1fff) as usize,
             2 if addr < 0xc000 => self.latch * 0x4000 + half,
             2 => self.prg.len() - 0x4000 + half,
             7 => (self.latch & 0x0f) * 0x8000 + (addr & 0x7fff) as usize,
@@ -272,8 +416,9 @@ impl Cartridge {
     }
 
     /// Write to the CPU bus at `$6000-$FFFF`: PRG RAM accepts writes where
-    /// present and enabled, MMC1 takes its serial register writes, and the
-    /// latch boards take writes in their range as the bank latch.
+    /// present and enabled, MMC1 takes its serial register writes, MMC3 its
+    /// register writes, and the latch boards take writes in their range as the
+    /// bank latch.
     pub fn cpu_write(&mut self, addr: u16, value: u8, ts: u64) {
         if (0x6000..0x8000).contains(&addr) && self.cpu_mapped(addr) {
             self.prg_ram_write(addr, value);
@@ -281,7 +426,27 @@ impl Cartridge {
         match self.mapper {
             1 if addr >= 0x8000 => self.mmc1.write(addr, value, ts),
             2 | 3 if addr >= 0x8000 => self.latch = self.latched(addr, value),
+            4 if addr >= 0x8000 => self.mmc3_write(addr, value),
             7 if addr >= 0x4020 => self.latch = self.latched(addr, value),
+            _ => {}
+        }
+    }
+
+    /// Take an MMC3 register write; the address parity selects the register.
+    fn mmc3_write(&mut self, addr: u16, value: u8) {
+        let m = &mut self.mmc3;
+        match addr & 0xe001 {
+            0x8000 => m.cmd = value,
+            0x8001 => m.regs[(m.cmd & 7) as usize] = value,
+            0xa000 => m.a000 = value,
+            0xa001 => m.a001 = value,
+            0xc000 => m.latch = value,
+            0xc001 => m.reload = true,
+            0xe000 => {
+                m.irq = false;
+                m.irq_enable = false;
+            }
+            0xe001 => m.irq_enable = true,
             _ => {}
         }
     }
@@ -297,10 +462,12 @@ impl Cartridge {
     }
 
     /// The CHR bank (and its size in bytes) the mapper shows at PPU `addr`:
-    /// MMC1 picks 4 KiB banks from the two CHR registers or one 8 KiB bank,
-    /// CNROM its latched 8 KiB bank, and every other board the first bank.
+    /// MMC3 picks 1 KiB banks, MMC1 4 KiB banks from the two CHR registers or
+    /// one 8 KiB bank, CNROM its latched 8 KiB bank, and every other board the
+    /// first bank.
     fn chr_bank(&self, addr: u16) -> (usize, usize) {
         match self.mapper {
+            4 => (self.mmc3_chr_bank(addr), 0x400),
             1 if self.mmc1.regs[0] & 0x10 != 0 => {
                 let bank = self.mmc1.regs[if addr & 0x1000 == 0 { 1 } else { 2 }];
                 (usize::from(bank), 0x1000)
@@ -316,11 +483,7 @@ impl Cartridge {
     /// numbers mask to the image like the reference's.
     pub fn ppu_read(&self, addr: u16) -> u8 {
         let (bank, size) = self.chr_bank(addr);
-        let image = if self.chr.is_empty() {
-            &self.chr_ram
-        } else {
-            &self.chr
-        };
+        let image = self.chr_image();
         image[chr_offset(bank, size, addr, image.len())]
     }
 
@@ -1006,5 +1169,203 @@ mod tests {
         cart.reset();
         assert_eq!(cart.cpu_read(0x8000), 0x22);
         assert_eq!(cart.mirroring(), Mirroring::Vertical);
+    }
+
+    /// MMC3 image: 8 KiB PRG bank `b` reads `b * 0x11` and 1 KiB CHR bank `b`
+    /// reads `b`, with the header's mirroring (`vertical` for vertical).
+    fn mmc3(prg_banks: u8, vertical: bool) -> Cartridge {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = prg_banks / 2;
+        v[5] = 16;
+        v[6] = 0x40 | u8::from(vertical);
+        let prg = prg_banks as usize * 0x2000;
+        v.resize(16 + prg + 128 * 1024, 0);
+        for b in 0..prg_banks as usize {
+            v[16 + b * 0x2000..16 + (b + 1) * 0x2000].fill((b * 0x11) as u8);
+        }
+        for b in 0..128usize {
+            let base = 16 + prg + b * 0x400;
+            v[base..base + 0x400].fill(b as u8);
+        }
+        Cartridge::new(&parse(&v).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mmc3_power_on_shows_the_identity_layout_and_header_mirroring() {
+        let cart = mmc3(16, false);
+        assert_eq!(cart.cpu_read(0x8000), 0x00, "bank register 6 is 0");
+        assert_eq!(cart.cpu_read(0xa000), 0x11, "bank register 7 is 1");
+        assert_eq!(cart.cpu_read(0xc000), 0xee, "the second-last bank is fixed");
+        assert_eq!(cart.cpu_read(0xe000), 0xff, "the last bank is fixed");
+        for b in 0..8usize {
+            assert_eq!(cart.ppu_read((b * 0x400) as u16), b as u8);
+        }
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        assert_eq!(mmc3(16, true).mirroring(), Mirroring::Vertical);
+        assert!(cart.cpu_mapped(0x6000), "8 KiB of work RAM");
+    }
+
+    #[test]
+    fn mmc3_bank_registers_select_chr_and_prg_banks() {
+        let mut cart = mmc3(16, false);
+        let select = |cart: &mut Cartridge, reg: u8, value: u8| {
+            cart.cpu_write(0x8000, reg, 100);
+            cart.cpu_write(0x8001, value, 101);
+        };
+        select(&mut cart, 2, 9);
+        assert_eq!(cart.ppu_read(0x1000), 9);
+        select(&mut cart, 5, 0x22);
+        assert_eq!(cart.ppu_read(0x1c00), 0x22);
+        select(&mut cart, 0, 3);
+        assert_eq!(cart.ppu_read(0x0000), 2, "register 0 covers a 2 KiB pair");
+        assert_eq!(cart.ppu_read(0x03ff), 2);
+        assert_eq!(cart.ppu_read(0x0400), 3);
+        select(&mut cart, 1, 6);
+        assert_eq!(cart.ppu_read(0x0800), 6);
+        assert_eq!(cart.ppu_read(0x0c00), 7);
+        select(&mut cart, 6, 5);
+        assert_eq!(cart.cpu_read(0x8000), 0x55);
+        select(&mut cart, 7, 4);
+        assert_eq!(cart.cpu_read(0xa000), 0x44);
+        cart.cpu_write(0xa000, 0, 200);
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+        cart.cpu_write(0xa000, 1, 201);
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        cart.cpu_write(0xa000, 2, 202);
+        assert_eq!(cart.mirroring(), Mirroring::Vertical, "only bit 0 counts");
+    }
+
+    #[test]
+    fn mmc3_prg_mode_swaps_the_fixed_bank() {
+        let mut cart = mmc3(16, false);
+        cart.cpu_write(0x8000, 0x46, 100);
+        cart.cpu_write(0x8001, 5, 101);
+        assert_eq!(cart.cpu_read(0xc000), 0x55, "mode 1 switches $C000");
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            0xee,
+            "with the second-last bank fixed at $8000"
+        );
+        cart.cpu_write(0x8000, 0x06, 102);
+        assert_eq!(cart.cpu_read(0x8000), 0x55, "mode 0 switches $8000");
+        assert_eq!(cart.cpu_read(0xc000), 0xee);
+        assert_eq!(cart.cpu_read(0xe000), 0xff);
+    }
+
+    #[test]
+    fn mmc3_chr_mode_swaps_the_pairs_with_the_singles() {
+        let mut cart = mmc3(16, false);
+        cart.cpu_write(0x8000, 0x80, 100);
+        assert_eq!(cart.ppu_read(0x1000), 0, "register 0's pair moves to $1000");
+        assert_eq!(cart.ppu_read(0x1400), 1);
+        assert_eq!(cart.ppu_read(0x1800), 2, "register 1's pair to $1800");
+        assert_eq!(cart.ppu_read(0x1c00), 3);
+        assert_eq!(cart.ppu_read(0x0000), 4, "the single banks to $0000");
+        assert_eq!(cart.ppu_read(0x0400), 5);
+        assert_eq!(cart.ppu_read(0x0800), 6);
+        assert_eq!(cart.ppu_read(0x0c00), 7);
+        cart.cpu_write(0x8001, 0x30, 101);
+        assert_eq!(cart.ppu_read(0x1000), 0x30);
+        assert_eq!(cart.ppu_read(0x1400), 0x31);
+    }
+
+    #[test]
+    fn mmc3_banks_mask_to_the_image() {
+        let mut cart = mmc3(16, false);
+        cart.cpu_write(0x8000, 6, 100);
+        cart.cpu_write(0x8001, 17, 101);
+        assert_eq!(cart.cpu_read(0x8000), 0x11, "PRG bank 17 wraps to bank 1");
+        cart.cpu_write(0x8000, 2, 102);
+        cart.cpu_write(0x8001, 130, 103);
+        assert_eq!(cart.ppu_read(0x1000), 2, "CHR bank 130 wraps to bank 2");
+        cart.cpu_write(0x8000, 7, 104);
+        cart.cpu_write(0x8001, 0xfe, 105);
+        assert_eq!(cart.cpu_read(0xa000), 0xee, "bank 254 wraps to bank 14");
+    }
+
+    #[test]
+    fn mmc3_work_ram_is_always_present_and_writable() {
+        let mut cart = mmc3(2, false);
+        assert!(cart.cpu_mapped(0x6000));
+        cart.cpu_write(0x6000, 0x33, 100);
+        cart.cpu_write(0x7fff, 0x44, 101);
+        cart.cpu_write(0xa001, 0x00, 102);
+        cart.cpu_write(0x6000, 0x55, 103);
+        assert_eq!(cart.cpu_read(0x6000), 0x55, "$A001 does not gate it");
+        assert_eq!(cart.cpu_read(0x7fff), 0x44);
+        assert!(!cart.cpu_mapped(0x5000));
+    }
+
+    #[test]
+    fn mmc3_reset_restores_the_registers_but_keeps_mirroring() {
+        let mut cart = mmc3(16, false);
+        cart.cpu_write(0x8001, 9, 101);
+        cart.cpu_write(0xa000, 1, 102);
+        cart.cpu_write(0xc000, 3, 103);
+        cart.reset();
+        assert_eq!(cart.cpu_read(0x8000), 0x00);
+        assert_eq!(cart.cpu_read(0xc000), 0xee);
+        assert_eq!(cart.ppu_read(0x0000), 0);
+        assert_eq!(
+            cart.mirroring(),
+            Mirroring::Horizontal,
+            "the $A000 latch stays"
+        );
+    }
+
+    #[test]
+    fn mmc3_scanline_counter_raises_the_line_on_zero() {
+        let mut cart = mmc3(2, false);
+        cart.cpu_write(0xc000, 3, 100);
+        cart.cpu_write(0xe001, 0, 101);
+        for _ in 0..3 {
+            cart.scanline_hook();
+            assert!(!cart.irq_level());
+        }
+        cart.scanline_hook();
+        assert!(cart.irq_level(), "3, 2, 1, 0");
+        cart.scanline_hook();
+        assert!(cart.irq_level(), "the line stays until acknowledged");
+        cart.cpu_write(0xe000, 0, 200);
+        assert!(!cart.irq_level());
+        cart.scanline_hook();
+        assert!(!cart.irq_level(), "and stays disabled");
+        // A pending reload lands on the next hook.
+        cart.cpu_write(0xc000, 1, 201);
+        cart.cpu_write(0xc001, 0, 202);
+        cart.scanline_hook();
+        assert!(!cart.irq_level(), "not enabled: nothing is raised");
+        cart.cpu_write(0xe001, 0, 203);
+        cart.scanline_hook();
+        assert!(cart.irq_level(), "1 then 0");
+        cart.cpu_write(0xe000, 0, 204);
+        cart.scanline_hook();
+        assert!(!cart.irq_level(), "disabled again");
+        cart.cpu_write(0xe001, 0, 205);
+        cart.scanline_hook();
+        cart.scanline_hook();
+        assert!(cart.irq_level(), "counting through zero keeps raising it");
+        assert!(!mmc1(8, 0, 0).irq_level());
+    }
+
+    #[test]
+    fn mmc3_catches_up_only_when_the_layout_changes() {
+        let mut cart = mmc3(2, false);
+        assert!(!cart.write_catches_up(0x8000, 0x00, 100), "same mode bits");
+        assert!(cart.write_catches_up(0x8000, 0x40, 100));
+        cart.cpu_write(0x8000, 0x40, 100);
+        assert!(cart.write_catches_up(0x8000, 0xc0, 101));
+        assert!(!cart.write_catches_up(0x8000, 0x41, 101));
+        assert!(cart.write_catches_up(0x8001, 0, 101));
+        assert!(
+            cart.write_catches_up(0x9fff, 0, 101),
+            "odd addresses are $8001"
+        );
+        assert!(cart.write_catches_up(0xa000, 0, 101));
+        assert!(!cart.write_catches_up(0xa001, 0, 101));
+        assert!(!cart.write_catches_up(0xc000, 0, 101));
+        assert!(!cart.write_catches_up(0xe001, 0, 101));
+        assert!(!cart.write_catches_up(0x7fff, 0, 101));
     }
 }

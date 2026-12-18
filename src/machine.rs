@@ -298,11 +298,11 @@ impl Bus for BusView<'_> {
                 *self.apu_dma += dma;
             }
             _ => {
-                if self.cart.write_catches_up(addr) {
+                if self.cart.write_catches_up(addr, value, ts) {
                     let dots = self.dots(ts);
                     self.ppu.line_update(dots, self.cart);
                 }
-                self.cart.cpu_write(addr, value);
+                self.cart.cpu_write(addr, value, ts);
             }
         }
     }
@@ -334,6 +334,24 @@ mod tests {
         v.resize(16 + prg + 2 * 8 * 1024, 0);
         for (bank, (lo, hi)) in [(0xffu8, 0x00u8), (0x00, 0xff)].into_iter().enumerate() {
             let tile = 16 + prg + bank * 8 * 1024 + 16;
+            v[tile..tile + 8].fill(lo);
+            v[tile + 8..tile + 16].fill(hi);
+        }
+        parse(&v).unwrap()
+    }
+
+    /// MMC1 image whose two 8 KiB CHR banks draw tile 1 in colours 1 and 2.
+    fn mmc1_rom() -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 2;
+        v[5] = 2;
+        v[6] = 0x10;
+        let prg = 2 * 16 * 1024;
+        v.resize(16 + prg + 4 * 4 * 1024, 0);
+        for bank in 0..4 {
+            let tile = 16 + prg + bank * 4 * 1024 + 16;
+            let (lo, hi) = if bank < 2 { (0xff, 0x00) } else { (0x00, 0xff) };
             v[tile..tile + 8].fill(lo);
             v[tile + 8..tile + 16].fill(hi);
         }
@@ -383,6 +401,42 @@ mod tests {
         assert!(
             row[120..].iter().all(|&c| c == PALETTE[0x2a]),
             "a work RAM write neither latches nor flushes"
+        );
+    }
+
+    #[test]
+    fn mmc1_fifth_bit_catches_the_line_up() {
+        let mut m = Machine::new(&mmc1_rom()).unwrap();
+        m.ppu.vram[..0x3c0].fill(1);
+        mid_line(&mut m);
+        for _ in 0..4 {
+            m.bus().write(0xa000, 1, 3672);
+        }
+        assert_eq!(m.ppu.tiles_drawn(), 0, "shifting bits in does not flush");
+        // The fifth bit commits CHR bank 0 = 15, masked to 8 KiB bank 1.
+        m.bus().write(0xa000, 0, 3672);
+        assert_eq!(m.ppu.tiles_drawn(), 15, "the commit flushes the line");
+        m.advance_ppu(FRAME_DOTS / 3 + 1);
+        let row = line_10(&m);
+        assert!(row[..120].iter().all(|&c| c == PALETTE[0x16]));
+        assert!(row[120..].iter().all(|&c| c == PALETTE[0x2a]));
+    }
+
+    #[test]
+    fn mmc1_reset_write_catches_the_line_up_and_guards_the_next_two_cycles() {
+        let mut m = Machine::new(&mmc1_rom()).unwrap();
+        m.ppu.vram[..0x3c0].fill(1);
+        mid_line(&mut m);
+        m.bus().write(0x8000, 0x80, 3672);
+        assert_eq!(m.ppu.tiles_drawn(), 15, "the reset write flushes the line");
+        m.bus().write(0xa000, 1, 3673);
+        m.bus().write(0xa000, 1, 3674);
+        assert_eq!(m.ppu.tiles_drawn(), 15, "ignored writes do not flush");
+        m.bus().write(0xa000, 1, 3675);
+        assert_eq!(
+            m.ppu.tiles_drawn(),
+            15,
+            "nor does a bit that is not the fifth"
         );
     }
 

@@ -1,0 +1,124 @@
+# Retroflux NES architecture
+
+Build one deterministic Rust NES machine. The first target is **Super Mario
+Bros. from power-on through frame 1,920**, not a complete CPU in isolation or
+50 games that merely boot. Frame 780 (Mario on a pipe) is a visual checkpoint,
+not the pass criterion. Match the [AI routes](suites/gameplay/acceptance/ntsc.json)
+and [imported movies](suites/gameplay/acceptance/tas.json) on video, audio,
+AV settings and termination at every step.
+
+## What to reuse
+
+- [Retroflux GB](https://github.com/nchapman/retroflux-gb/blob/88bd91d1efbe11540123a1e20fb6581f47a930e3/docs/architecture.md)
+  separates the native machine, SDK adapter and libretro export. Keep that
+  boundary, timed bus operations, non-mutating inspection and transactional
+  restore. Don't reuse GB's instruction-boundary pacing, boot state or clocks.
+- FCEUmm is the behavioral reference, not the implementation blueprint.
+  Measure power-on, first-frame timing, input sampling, palette and audio
+  output on the pinned core before implementing them. Compare observations
+  from small test cartridges; don't translate reference code. Prioritize the
+  first observable difference, not internal resemblance to the reference.
+- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/e80aacb6fea08b72042d3a9702f03b9db8f9b959/docs/authoring-patterns.md)
+  for inspection, state codecs and conformance. Keep NES timing, mixing and
+  mapping local. Introduce optional helpers only when their behavior fits.
+
+## Ownership and execution
+
+```text
+Native tests ────────────────┐
+libretro export → SDK adapter ┴→ Machine: power, reset, step, snapshot
+                                 ├─ CPU: 2A03 bus-cycle sequencer
+                                 └─ Board: time, DMA, interrupt lines, buses
+                                     ├─ CPU RAM, controllers, APU
+                                     ├─ PPU: raster, OAM, palette, nametable RAM
+                                     └─ Cartridge: PRG, CHR, RAM, mapper
+```
+
+`Machine` owns all mutable guest state. `Board` is the console interconnect,
+not a cartridge board. Split borrows for a cycle; devices never call back
+through a global machine. Keep these as modules in the existing crate, not a
+framework of pluggable devices. The export contains no emulation logic.
+
+1. **One clock.** Start with a literal NTSC cycle loop and an integer master
+   timestamp (12 ticks per CPU cycle, 4 per PPU dot). Give simultaneous edges
+   an explicit, tested order. The CPU offers one bus operation at a time;
+   DMA arbitration can delay it for sprite transfers or DMC reads. Keep the
+   PPU and APU advancing during stalls. Track NMI edges separately from
+   level-sensitive APU and mapper IRQs. Preserve phase across host calls.
+2. **Two buses, one cartridge.** Decode CPU RAM mirrors, registers, controller
+   strobes, open bus and PRG accesses on the CPU side. Route PPU pattern
+   fetches and nametable mapping through the same cartridge. Expose timed PPU
+   address activity to mappers, including dummy fetches, so MMC3 can qualify
+   A12 transitions. Never implement mapper IRQs as a generic end-of-line hook.
+   Debug peeks must not clock a mapper, clear a flag or shift a controller.
+3. **Presentation is not timing.** Run the full raster including blanking,
+   odd-frame timing, sprite evaluation and status races. Produce color indices
+   and emphasis before palette conversion and overscan cropping. Target the
+   observed 256×224 Mario output with eight rows cropped at top and bottom.
+   Clock the APU and DMC together; preserve mixer, filter and fractional sample
+   state. Emit the actual 48 kHz sample count, not a fixed 800 per call.
+   Measure the first frame boundary and sample phase before optimizing.
+4. **Host boundary.** The SDK adapter snapshots input once per step; the guest
+   controls latching and serial reads. Preserve simultaneous Left+Right and
+   Up+Down, including on a single step. Test both pairs explicitly against
+   the pinned `fceumm_up_down_allowed=enabled` behavior. Do not retime movie
+   input or infer intent from d-pad combinations. Publish pixels, stereo
+   output and memory views. Distinguish power, soft reset, snapshot restore and
+   host-owned battery data. Validate a versioned snapshot against content and
+   mode before committing it. Include pending transfers, interrupt edges,
+   partial CPU operations, mapper state and output phase. No FCEUmm state
+   file compatibility is required.
+
+## Delivery order
+
+Counts come from the 50 distinct cartridge headers in `ntsc`, not from
+filenames or a compatibility database. They measure *potential coverage*,
+not passing games. The seven `tas` cases reuse six of these images. Replay
+those movies as each board becomes available; do not defer all long runs
+until the last stage. Check the effective configuration in each lock.
+
+| Stage | Build and prove | AI cases in reach |
+|---|---|---:|
+| 0. Baseline | Preserve pins and startup observations. Reproduce the pilot offline and demonstrate a deliberate mismatch. | 0 |
+| 1. NROM (0) | Validate iNES/NES 2.0 lengths, trainer, mirroring, PRG/CHR and RAM. Reject unsupported boards explicitly. Use tiny generated cartridges for reset-vector reads, bus timing, interrupts, controller shifts and DMA. Bring up background, sprites and sound together through the Mario pilot, then the other NROM routes. | 16 |
+| 2. Simple banks | UxROM (2, 10), CNROM (3, 4), AxROM (7, 1). Test PRG/CHR switching, board-specific conflicts and single-screen mirroring. | 31 |
+| 3. MMC1 (1) | Serial writes, adjacent-cycle behavior, bank modes and RAM gating. | 41 |
+| 4. MMC3 (4) | Bank layout, qualified PPU edges and IRQ timing. Test scanline splits against actual fetches. | 49 |
+| 5. MMC5 (5) | Isolate extended mapping, fetch-dependent graphics, IRQ and expansion audio work. Validate Castlevania III. | 50 |
+
+No frozen header advertises battery storage. Test persistence separately with
+synthetic fixtures. PAL, disk systems, extra peripherals and unrepresented
+boards are outside this milestone. No game-specific execution shortcuts.
+
+## Verification loop
+
+Build the candidate at the configured path (`cargo build --release --locked
+--workspace` for the current release setup). From the project root:
+
+```sh
+mise run lab -- --local retroflux.local.toml doctor
+mise run lab -- --local retroflux.local.toml suite run --suite ntsc --case super-mario-bros
+mise run lab -- --local retroflux.local.toml suite run --suite tas --case mario-warpless
+mise run lab -- --local retroflux.local.toml verify
+```
+
+Record the last match and first difference. Narrow it with an optional bounded
+trace of timestamp, PC, bus owner, address, value, PPU position, interrupt
+lines and sample count. A candidate trace suggests a cause; it does not prove
+what FCEUmm did. Add a failing synthetic test, fix the behavior, replay the
+case and rerun earlier boards. Never relax channels or regenerate inputs to
+clear a failure. Keep optimizations behind differential tests of the cycle loop.
+
+**Done for this scope:** `mise run check`, native/export agreement, reset and
+restore checks, and 57/57 cold matches over 307,776 frames with no blockers.
+Report revision, lock digests, mismatches and exclusions. FCEUmm matching
+itself proves only that the inputs reproduce. See [gameplay verification](suites/gameplay/README.md).
+
+## Provenance
+
+The macOS ARM64 build of [FCEUmm](https://github.com/libretro/libretro-fceumm)
+reports `(SVN) fb919fb`. [Project metadata](retroflux.toml)
+pins the binary SHA-256; the private lock pins effective options. Source review
+is architectural only. Record exact build provenance and resolve licensing
+before distributing any artifacts; source revision alone is not a reproducible
+build. Keep private assets and raw traces out of Git.

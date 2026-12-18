@@ -1,0 +1,5 @@
+# Copy to retroflux.local.toml. Use .so instead of .dylib on Linux.
+[paths]
+reference = "/absolute/path/to/trusted_reference.dylib"
+candidate = "target/debug/libretroflux_nes_libretro.dylib"
+content = "/absolute/path/to/private/content"

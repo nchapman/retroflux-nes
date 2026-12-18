@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "reference_options": [
+    "fceumm_up_down_allowed=enabled"
+  ],
+  "cases": [
+    {
+      "id": "donkey-kong",
+      "content": "roms/Donkey Kong (World) (Rev 1).zip",
+      "recording": "recordings/donkey-kong.rfr",
+      "goal": "Replay TASVideos 1352M by Phil from power-on.",
+      "compare": "video,audio,av",
+      "fast": true,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 4127,
+          "label": "Mario is on the upper platform of the rivet stage."
+        }
+      ]
+    },
+    {
+      "id": "rescue-rangers",
+      "content": "roms/Chip 'n Dale - Rescue Rangers (USA).zip",
+      "recording": "recordings/rescue-rangers.rfr",
+      "goal": "Replay TASVideos 1816M by Aglar from power-on.",
+      "compare": "video,audio,av",
+      "fast": false,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 35721,
+          "label": "The final Rescue Rangers dialogue displays END."
+        }
+      ]
+    },
+    {
+      "id": "ducktales",
+      "content": "roms/DuckTales (USA).zip",
+      "recording": "recordings/ducktales.rfr",
+      "goal": "Replay TASVideos 2441M by Aglar and MESHUGGAH from power-on.",
+      "compare": "video,audio,av",
+      "fast": false,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 25526,
+          "label": "Scrooge is in the final treasure race with the rope above him."
+        }
+      ]
+    },
+    {
+      "id": "tetris-max-score",
+      "content": "roms/Tetris (USA).zip",
+      "recording": "recordings/tetris-max-score.rfr",
+      "goal": "Replay TASVideos 4853M by r57shell and Archanfel from power-on.",
+      "compare": "video,audio,av",
+      "fast": false,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 10405,
+          "label": "The line counter reads 168 with a vertical straight piece on the right."
+        }
+      ]
+    },
+    {
+      "id": "castlevania",
+      "content": "roms/Castlevania (USA) (Rev 1).zip",
+      "recording": "recordings/castlevania.rfr",
+      "goal": "Replay TASVideos 6630M by scrimpeh from power-on.",
+      "compare": "video,audio,av",
+      "fast": false,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 47985,
+          "label": "Simon faces the final boss in stage 18."
+        }
+      ]
+    },
+    {
+      "id": "mario-minimum-presses",
+      "content": "roms/Super Mario Bros. (World).zip",
+      "recording": "recordings/mario-minimum-presses.rfr",
+      "goal": "Replay TASVideos 6785M by OmerAras55 and Brandon from power-on.",
+      "compare": "video,audio,av",
+      "fast": false,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 20895,
+          "label": "Mario reaches Bowser and the axe in World 8-4."
+        }
+      ]
+    },
+    {
+      "id": "mario-warpless",
+      "content": "roms/Super Mario Bros. (World).zip",
+      "recording": "recordings/mario-warpless.rfr",
+      "goal": "Replay TASVideos 3728M by HappyLee and Mars608 from power-on.",
+      "compare": "video,audio,av",
+      "fast": false,
+      "tags": [
+        "tasvideos"
+      ],
+      "milestones": [
+        {
+          "frame": 67117,
+          "label": "The victory sequence has started in World 8-4 after visiting all 32 stages."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+version = 1
+
+[project]
+name = "retroflux-nes"
+system = "Nintendo Entertainment System (NES)"
+
+[reference]
+name = "FCEUmm"
+revision = "(SVN) fb919fb"
+sha256 = "f6a5441013fe5a807e8ad97273e3d980660f44aa632bd6af2079dfd392521fe8"
+
+[modes.ntsc]
+player = "model"
+presets = "suites/gameplay/presets/ntsc.json"
+
+[suites.ntsc]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/ntsc.json"
+workspace = "gameplay/ntsc"
+pins = "suites/gameplay/acceptance/ntsc.sha256"
+
+[suites.tas]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/tas.json"
+workspace = "gameplay/tas"
+pins = "suites/gameplay/acceptance/tas.sha256"

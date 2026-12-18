@@ -1,4 +1,6 @@
 /target/
+.pi/
+__pycache__/
 .retroflux/
 retroflux.local.toml
 mise.local.toml

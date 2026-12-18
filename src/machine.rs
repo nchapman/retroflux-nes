@@ -1,32 +1,303 @@
-//! Synthetic machine. Keep host APIs and wall time out of this module.
+//! The NES machine: one clock driving the CPU, PPU and APU over a shared bus.
+//!
+//! The CPU offers one bus operation at a time; the PPU and APU advance to the
+//! CPU timestamp at each instruction boundary, and register accesses carry the
+//! current timestamp so the progressive raster can draw up to the right pixel.
+//! The frame boundary is at vblank, matching the reference, and the APU emits
+//! the actual 48 kHz sample count for the frame.
 
-pub(crate) const WIDTH: usize = 16;
-pub(crate) const HEIGHT: usize = 8;
+use crate::apu::Apu;
+use crate::board::Cartridge;
+use crate::cpu::{Bus, Cpu};
+use crate::ppu::Ppu;
+use crate::rom::{self, Rom};
+use retroflux_sdk::{Button, Joypad, StereoSample};
 
-#[derive(Default)]
-pub(crate) struct Machine {
-    column: usize,
+pub use crate::ppu::{HEIGHT, WIDTH};
+
+/// NTSC frame rate measured on the pinned core.
+pub const FPS: f64 = 1_008_307_711.0 / 16_777_215.0;
+/// Audio sample rate.
+pub const SAMPLE_RATE: usize = 48_000;
+/// Dots in a full frame (one less on odd frames).
+const FRAME_DOTS: u64 = 89_342;
+
+/// Standard controller serial state for one port.
+#[derive(Clone, Debug, Default)]
+struct Controller {
+    shift: u8,
+    latch: u8,
+    strobe: bool,
 }
 
-impl Machine {
-    pub(crate) fn step(&mut self, reverse: bool) -> [[u16; WIDTH]; HEIGHT] {
-        let mut row = [0; WIDTH];
-        row[self.column] = if reverse { 0xf800 } else { 0x07e0 };
-        let stride = if reverse { WIDTH - 1 } else { 1 };
-        self.column = (self.column + stride) % WIDTH;
-        [row; HEIGHT]
+impl Controller {
+    fn write(&mut self, v: u8, pad: u8) {
+        if v & 1 != 0 {
+            self.strobe = true;
+            self.latch = pad;
+            self.shift = pad;
+        } else {
+            if self.strobe {
+                self.latch = pad;
+                self.shift = pad;
+            }
+            self.strobe = false;
+        }
+    }
+
+    fn read(&mut self) -> u8 {
+        if self.strobe {
+            return self.latch & 1;
+        }
+        let bit = self.shift & 1;
+        self.shift >>= 1;
+        self.shift |= 0x80;
+        bit
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// A loaded, runnable machine.
+pub struct Machine {
+    cpu: Cpu,
+    apu: Apu,
+    ppu: Ppu,
+    cart: Cartridge,
+    ram: [u8; 2048],
+    controllers: [Controller; 2],
+    /// CPU data-bus latch: the last byte read (the reference's open bus).
+    open_bus: u8,
+    pad: [u8; 2],
+    /// Dots completed before the current frame: every PPU event at cumulative dot `d`
+    /// fires once the CPU reaches `ceil(d / 3)`.
+    total_dots: u64,
+    /// CPU timestamp at the end of the previous frame (the audio frame origin).
+    frame_end_ts: u64,
+    oam_dma: Option<u8>,
+    apu_dma: u32,
+    frame_done: bool,
+    /// Samples from the most recent frame.
+    pub samples: Vec<StereoSample>,
+}
 
-    #[test]
-    fn reversing_at_the_left_edge_wraps() {
-        let mut machine = Machine::default();
-        assert_eq!(machine.step(true)[0][0], 0xf800);
-        assert_eq!(machine.step(false)[0][WIDTH - 1], 0x07e0);
-        assert_eq!(machine.step(false)[0][0], 0x07e0);
+impl Machine {
+    /// Build a machine from a parsed ROM.
+    pub fn new(rom: &Rom) -> Result<Self, rom::RomError> {
+        let cart = Cartridge::new(rom)?;
+        let mut ram = [0u8; 2048];
+        ram.fill(0xff);
+        Ok(Self {
+            cpu: Cpu::power(),
+            apu: Apu::power(),
+            ppu: Ppu::power(),
+            cart,
+            ram,
+            controllers: [Controller::default(), Controller::default()],
+            open_bus: 0,
+            pad: [0, 0],
+            total_dots: 0,
+            frame_end_ts: 0,
+            oam_dma: None,
+            apu_dma: 0,
+            frame_done: false,
+            samples: Vec::new(),
+        })
+    }
+
+    /// Soft reset between frames: register files restart, memory contents persist.
+    pub fn reset(&mut self) {
+        self.cpu.reset();
+        self.apu = Apu::power();
+        self.ppu.reset();
+        self.cart.reset();
+        self.oam_dma = None;
+        self.frame_done = false;
+    }
+
+    /// Latch the sampled joypad state for both ports.
+    pub fn set_input(&mut self, pads: [Joypad; 2]) {
+        for (i, pad) in pads.iter().enumerate() {
+            self.pad[i] = nes_pad(*pad);
+        }
+    }
+
+    /// The cropped XRGB8888 image from the most recent frame.
+    pub fn ppu_frame(&self) -> &[u32] {
+        &self.ppu.frame
+    }
+
+    /// Dots the CPU has covered within the current frame at timestamp `ts`.
+    fn dots(&self, ts: u64) -> u32 {
+        (ts * 3).saturating_sub(self.total_dots) as u32
+    }
+
+    fn advance_ppu(&mut self, ts: u64) {
+        if self.ppu.advance(self.dots(ts), &self.cart) {
+            self.frame_done = true;
+        }
+    }
+
+    /// Run one frame, producing video and audio.
+    pub fn run_frame(&mut self) {
+        self.frame_done = false;
+        let frame_dots = FRAME_DOTS - u64::from(self.ppu.kook);
+        let mut guard = 0;
+        while !self.frame_done {
+            self.cpu.nmi_pending |= self.ppu.nmi_edge;
+            self.ppu.nmi_edge = false;
+            self.cpu.irq_line = self.apu.irq();
+            self.step_cpu();
+            guard += 1;
+            if guard > 200_000 {
+                break;
+            }
+        }
+        // The reference rebases the CPU timestamp to zero right after each frame's
+        // flush, so the audio sees the cycles run since the previous frame's end.
+        let ran = (self.cpu.ts - self.frame_end_ts) as u32;
+        // A DMC DMA at the boundary extends the reference's timestamp; the PPU
+        // does not run those cycles, so the dot origin follows the CPU.
+        let dma = self.apu.frame_end(ran, &mut |a| self.cart.cpu_read(a));
+        self.cpu.ts += u64::from(dma);
+        self.cpu.hook_ts += u64::from(dma);
+        self.frame_end_ts = self.cpu.ts;
+        self.samples = std::mem::take(&mut self.apu.samples);
+        self.total_dots += frame_dots + u64::from(dma) * 3;
+    }
+
+    fn step_cpu(&mut self) {
+        let mut bus = BusView {
+            ram: &mut self.ram,
+            ppu: &mut self.ppu,
+            apu: &mut self.apu,
+            cart: &mut self.cart,
+            controllers: &mut self.controllers,
+            open_bus: &mut self.open_bus,
+            pad: &self.pad,
+            oam_dma: &mut self.oam_dma,
+            apu_dma: &mut self.apu_dma,
+            total_dots: self.total_dots,
+            frame_end_ts: self.frame_end_ts,
+        };
+        self.cpu.step(&mut bus);
+        let dma = std::mem::take(&mut self.apu_dma);
+        self.cpu.ts += u64::from(dma);
+        if let Some(page) = self.oam_dma.take() {
+            self.run_oam_dma(page);
+        }
+        self.advance_ppu(self.cpu.ts);
+    }
+
+    /// OAM DMA: 256 alternating read/write cycles through `$2004`.
+    fn run_oam_dma(&mut self, page: u8) {
+        let base = (page as u16) << 8;
+        let start = self.cpu.ts;
+        let mut bus = BusView {
+            ram: &mut self.ram,
+            ppu: &mut self.ppu,
+            apu: &mut self.apu,
+            cart: &mut self.cart,
+            controllers: &mut self.controllers,
+            open_bus: &mut self.open_bus,
+            pad: &self.pad,
+            oam_dma: &mut self.oam_dma,
+            apu_dma: &mut self.apu_dma,
+            total_dots: self.total_dots,
+            frame_end_ts: self.frame_end_ts,
+        };
+        for i in 0..256u16 {
+            let ts = start + 1 + u64::from(i) * 2;
+            let v = bus.read(base.wrapping_add(i), ts);
+            bus.write(0x2004, v, ts + 1);
+        }
+        self.cpu.ts = start + 512;
+    }
+}
+
+/// Map the SDK joypad bitmask to the NES serial order (A,B,Select,Start,U,D,L,R).
+fn nes_pad(pad: Joypad) -> u8 {
+    let mut v = 0u8;
+    let order = [
+        Button::A,
+        Button::B,
+        Button::Select,
+        Button::Start,
+        Button::Up,
+        Button::Down,
+        Button::Left,
+        Button::Right,
+    ];
+    for (i, b) in order.iter().enumerate() {
+        if pad.pressed(*b) {
+            v |= 1 << i;
+        }
+    }
+    v
+}
+
+/// Split-borrow bus view handed to the CPU.
+struct BusView<'a> {
+    ram: &'a mut [u8; 2048],
+    ppu: &'a mut Ppu,
+    apu: &'a mut Apu,
+    cart: &'a mut Cartridge,
+    controllers: &'a mut [Controller; 2],
+    open_bus: &'a mut u8,
+    pad: &'a [u8; 2],
+    oam_dma: &'a mut Option<u8>,
+    /// DMC DMA stall cycles owed to the CPU after a `$4015`/`$4017` write.
+    apu_dma: &'a mut u32,
+    total_dots: u64,
+    frame_end_ts: u64,
+}
+
+impl BusView<'_> {
+    fn dots(&self, ts: u64) -> u32 {
+        (ts * 3).saturating_sub(self.total_dots) as u32
+    }
+}
+
+impl Bus for BusView<'_> {
+    fn read(&mut self, addr: u16, ts: u64) -> u8 {
+        let v = match addr {
+            0x0000..=0x1fff => self.ram[(addr & 0x7ff) as usize],
+            0x2000..=0x3fff => self.ppu.read(addr, self.dots(ts), self.cart),
+            0x4016 | 0x4017 => {
+                let port = (addr & 1) as usize;
+                self.controllers[port].read() | (*self.open_bus & 0xc0)
+            }
+            0x4015 => self.apu.status(),
+            0x4000..=0x4017 => *self.open_bus,
+            _ if self.cart.cpu_mapped(addr) => self.cart.cpu_read(addr),
+            _ => *self.open_bus,
+        };
+        *self.open_bus = v;
+        v
+    }
+
+    fn write(&mut self, addr: u16, value: u8, ts: u64) {
+        match addr {
+            0x0000..=0x1fff => self.ram[(addr & 0x7ff) as usize] = value,
+            0x2000..=0x3fff => self.ppu.write(addr, value, self.dots(ts), self.cart),
+            0x4014 => *self.oam_dma = Some(value),
+            0x4016 => {
+                self.controllers[0].write(value, self.pad[0]);
+                self.controllers[1].write(value, self.pad[1]);
+            }
+            0x4000..=0x4013 | 0x4015 | 0x4017 => {
+                let per_ts = (ts - self.frame_end_ts) as u32;
+                let dma = self
+                    .apu
+                    .write(addr, value, per_ts, &mut |a| self.cart.cpu_read(a));
+                *self.apu_dma += dma;
+            }
+            _ => self.cart.cpu_write(addr, value),
+        }
+    }
+
+    fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
+        let per_ts = (ts - self.frame_end_ts) as u32;
+        let cart = &self.cart;
+        self.apu
+            .sound_tick(cycles, per_ts, &mut |a| cart.cpu_read(a))
     }
 }

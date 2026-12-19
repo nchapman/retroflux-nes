@@ -39,6 +39,16 @@ cargo clippy --locked --workspace --all-features --lib -- -W clippy::unwrap_used
 grep -rnE '#!?\\[(expect|allow)\\(' src tests libretro/src || test $? = 1
 """
 
+[tasks.bench]
+description = "Time the candidate against the pinned reference on a frozen suite"
+usage = """
+arg "[suite]" default="ntsc" help="Frozen suite lock to time" {
+  choices "ntsc" "tas"
+}
+arg "[trials]" default="3" help="Fresh runs per core and case"
+"""
+run = "sh tools/bench.sh \"${usage_suite?}\" \"${usage_trials?}\""
+
 [tasks.check]
 run = [
     "cargo fmt --all --check",

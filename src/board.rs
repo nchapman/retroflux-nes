@@ -267,6 +267,13 @@ impl Cartridge {
             ex_ram: [0; 1024],
             bus_conflicts: matches!(rom.mapper, 2 | 3) && rom.nes2 && rom.submapper == 2,
         };
+        // All boards with work RAM power up on bank zero at $6000. Seed it
+        // only once; the host still owns any overlapping battery bytes.
+        if let Some(trainer) = &rom.trainer
+            && let Some(window) = cart.prg_ram.get_mut(0x1000..0x1200)
+        {
+            window.copy_from_slice(trainer.as_slice());
+        }
         cart.sync_banks();
         Ok(cart)
     }

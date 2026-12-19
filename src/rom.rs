@@ -21,6 +21,8 @@ pub enum Mirroring {
 /// A parsed cartridge image: ROM data plus the mapping facts from the header.
 #[derive(Clone, Debug)]
 pub struct Rom {
+    /// Optional power-on data for CPU addresses `$7000-$71FF`.
+    pub trainer: Option<Box<[u8; TRAINER]>>,
     /// PRG ROM bytes, a multiple of 16 KiB.
     pub prg: Vec<u8>,
     /// CHR ROM bytes, a multiple of 8 KiB; empty when CHR RAM is used.
@@ -103,10 +105,16 @@ pub fn parse(bytes: &[u8]) -> Result<Rom, RomError> {
     let battery = header[6] & 0x02 != 0;
     let (prg_ram, prg_ram_save, chr_ram) = ram_sizes(header, nes2, chr_size);
 
-    let mut offset = 16;
-    if header[6] & 0x04 != 0 {
-        offset += TRAINER;
-    }
+    let trainer = if header[6] & 0x04 != 0 {
+        Some(
+            bytes[16..]
+                .first_chunk::<TRAINER>()
+                .ok_or(RomError::Truncated)?,
+        )
+    } else {
+        None
+    };
+    let offset = 16 + trainer.map_or(0, |data| data.len());
     let prg_end = offset.checked_add(prg_size).ok_or(RomError::Truncated)?;
     let chr_end = prg_end.checked_add(chr_size).ok_or(RomError::Truncated)?;
     let prg = bytes.get(offset..prg_end).ok_or(RomError::Truncated)?;
@@ -115,6 +123,7 @@ pub fn parse(bytes: &[u8]) -> Result<Rom, RomError> {
         return Err(RomError::BadPrgSize);
     }
     Ok(Rom {
+        trainer: trainer.copied().map(Box::new),
         prg: prg.to_vec(),
         chr: chr.to_vec(),
         mapper,
@@ -237,11 +246,12 @@ mod tests {
     }
 
     #[test]
-    fn trainer_is_skipped() {
+    fn trainer_precedes_prg_rom() {
         let mut v = image(1, 1, 0x04);
         v.splice(16..16, std::iter::repeat_n(0xab, TRAINER));
         v[16 + TRAINER] = 0x42;
         let rom = parse(&v).unwrap();
+        assert_eq!(rom.trainer.as_deref(), Some(&[0xab; TRAINER]));
         assert_eq!(rom.prg[0], 0x42);
     }
 

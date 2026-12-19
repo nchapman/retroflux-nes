@@ -151,6 +151,12 @@ impl Emulator for Core {
         self.machine.save_ram().len()
     }
 
+    fn init_save_ram(&self, bytes: &mut [u8]) {
+        // A trainer can seed the battery window. A host save, if present,
+        // replaces these power-on bytes before the first step.
+        bytes.copy_from_slice(self.machine.save_ram());
+    }
+
     fn state_bytes(&self) -> usize {
         self.state_bytes
     }

@@ -58,6 +58,9 @@ fn content_identity(rom: &Rom) -> u64 {
     if rom.chr.len() > rom.prg.len() {
         fold(&(rom.prg.len() as u64).to_le_bytes());
     }
+    if let Some(trainer) = &rom.trainer {
+        fold(trainer.as_slice());
+    }
     fold(&rom.prg);
     fold(&rom.chr);
     hash

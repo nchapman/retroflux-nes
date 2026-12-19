@@ -208,3 +208,74 @@ fn mmc1_host_battery_replaces_only_the_saved_bank_after_restore() {
     assert_eq!(&host.session().system_ram()[..2], &[0x37, 0x55]);
     assert!(host.session().battery().iter().all(|c| c.get() == 0x55));
 }
+
+fn trainer_rom() -> Vec<u8> {
+    let mut rom = tiny_rom();
+    let code = [
+        0xad, 0xff, 0x6f, 0x85, 0, // byte before trainer -> $00
+        0xad, 0x00, 0x70, 0x85, 1, // first byte -> $01
+        0xad, 0xff, 0x71, 0x85, 2, // last byte -> $02
+        0xad, 0x00, 0x72, 0x85, 3, // byte after trainer -> $03
+        0xee, 0x00, 0x70, // INC $7000 once per reset
+        0x4c, 0x17, 0x80,
+    ];
+    rom[16..][..code.len()].copy_from_slice(&code);
+    rom[6] |= 4;
+    rom.splice(16..16, [0x37; 512]);
+    rom[16 + 511] = 0x92;
+    rom
+}
+
+#[test]
+fn trainer_seeds_work_ram_only_at_power_on() {
+    for mmc1 in [false, true] {
+        let mut rom = trainer_rom();
+        if mmc1 {
+            rom[6] = 0x16; // MMC1 with trainer and battery
+            rom[7] = 8;
+            rom[10] = 0x77; // volatile bank first, saved bank second
+        }
+        let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+        if mmc1 {
+            host.restore_save_ram(&vec![0xaa; 8192]).unwrap();
+        }
+        host.run_frames(1).unwrap();
+        assert_eq!(&host.session().system_ram()[..4], &[0, 0x37, 0x92, 0]);
+        host.reset().unwrap();
+        host.run_frames(1).unwrap();
+        assert_eq!(&host.session().system_ram()[..4], &[0, 0x38, 0x92, 0]);
+        assert!(host.session().battery().iter().all(|c| c.get() == 0xaa));
+    }
+}
+
+#[test]
+fn snapshots_distinguish_trainer_payloads() {
+    let mut rom = trainer_rom();
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let snapshot = host.capture_state().unwrap();
+    rom[16 + 256] ^= 1;
+    let mut other = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    assert!(other.restore_state(&snapshot).is_err());
+}
+
+#[test]
+fn fresh_battery_starts_with_the_trainer_before_the_first_frame() {
+    let mut rom = trainer_rom();
+    rom[6] |= 2;
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    assert_eq!(host.session().battery()[0x1000].get(), 0x37);
+    host.run_frames(1).unwrap();
+    assert_eq!(&host.session().system_ram()[..4], &[0, 0x37, 0x92, 0]);
+    assert_eq!(host.session().battery()[0x1000].get(), 0x38);
+}
+
+#[test]
+fn host_save_takes_precedence_over_overlapping_trainer_bytes() {
+    let mut rom = trainer_rom();
+    rom[6] |= 2; // NROM saves the whole work RAM window
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    host.restore_save_ram(&vec![0xaa; 8192]).unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!(&host.session().system_ram()[..4], &[0xaa; 4]);
+    assert_eq!(host.session().battery()[0x1000].get(), 0xab);
+}

@@ -419,7 +419,15 @@ impl BusView<'_> {
                     cpu.ts += 512;
                 }
             }
-            if FAST && pc.wrapping_sub(cpu.pc) <= 5 && cpu.ts < next {
+            // Apart from self-jumps, foldable loops end in a relative branch.
+            // The displacement from PC + 2 is still on the bus. A match is
+            // only a hint: idle() checks the actual code and device state.
+            let back = pc.wrapping_sub(cpu.pc);
+            if FAST
+                && back <= 5
+                && cpu.ts < next
+                && (back == 0 || *self.open_bus == 0xfe - back as u8)
+            {
                 self.idle(cpu, next);
             }
             if !FAST || cpu.ts >= next {
@@ -1178,6 +1186,23 @@ mod tests {
         fast.run_frame();
         slow.run::<false>();
         assert!(fast.snapshot() == slow.snapshot());
+    }
+
+    #[test]
+    fn short_jumps_back_to_ram_updates_match_single_steps() {
+        // JMP leaves its target high byte on the bus. At $fc00 this also
+        // looks like the displacement of a branch from $fc02 to $fc00.
+        for page in [0x80, 0xfc] {
+            let mut rom = cnrom_rom();
+            let start = usize::from(page - 0x80) << 8;
+            rom.prg[start..start + 5].copy_from_slice(&[0xe6, 0x10, 0x4c, 0, page]);
+            rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, page]);
+            let mut fast = Machine::new(&rom).unwrap();
+            let mut slow = fast.clone();
+            fast.run_frame();
+            slow.run::<false>();
+            assert!(fast.snapshot() == slow.snapshot(), "page ${page:02x}");
+        }
     }
 
     #[test]

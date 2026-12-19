@@ -41,12 +41,20 @@ press Enter first and sample a second later. The measured loop then runs from
 power-on at full speed, so a long `tas` case gives the most time to sample.
 Recheck the full suite after a change.
 
+For a combined speed ratio, sum `aggregate.reference.elapsed_ns` across both
+reports and divide by the corresponding candidate sum (same trials and frame
+counts). Check tail latency separately: compare each case's pooled
+`summary.candidate.p99_ns` against `summary.reference.p99_ns`, lower is better.
+Don't average percentiles. A lead of only a few percent can shift between runs.
+
 ## What can be skipped
 
-- CPU execution runs to the next PPU event. Register accesses still use the
-  instruction timestamp. The bus resamples interrupt lines after device I/O,
-  PPU events and APU hooks, rather than after every RAM or ROM access.
-  `src/cpu/idle.rs` folds only whole iterations of
+- The CPU stops for NMI, mapper IRQ clocks and frame boundaries. Before
+  device I/O the bus processes raster events through the **last completed**
+  instruction, then timestamps the access itself. DMA from internal RAM can
+  transfer a whole page while still charging all 512 cycles. Device pages
+  retain the individual bus accesses.
+- `src/cpu/idle.rs` folds only whole iterations of
   read-only loops in a single immutable PRG window, stopping before the
   next sound hook or possible wake-up. Status reads require an additional
   check that the latches and raster cannot change. Tests compare registers,
@@ -56,7 +64,9 @@ Recheck the full suite after a change.
   a snapshot rebuilds the tables rather than reading cached offsets from it.
 - `src/ppu/rows.rs` reuses uninterrupted background rows only when both
   nametable rows, attributes, palette, scroll address and pattern mapping
-  still match. Fine X selects a slice of the cached pixels. CHR RAM edits
+  still match. On a miss, both captured pages form a 64-tile ring; the
+  renderer reads the mapped pattern bytes directly and retains both
+  lookahead tiles. Fine X selects a slice of the cached pixels. CHR RAM edits
   invalidate the cache; split lines use progressive rendering. Tests in
   `src/ppu/differential.rs` compare against scalar fetches. Final RGB rows
   are reused only if the composed indices and emphasis match, and never

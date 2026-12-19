@@ -346,8 +346,12 @@ impl Ppu {
                 self.end_frame(cart);
                 return None;
             }
-            self.fire_event(cart);
-            next = self.next_event();
+            if next >= self.vis_base() {
+                next = self.advance_line_events(target, cart);
+            } else {
+                self.fire_event(cart);
+                next = self.next_event();
+            }
         }
         self.dots = target;
         Some(next)
@@ -362,13 +366,28 @@ impl Ppu {
         }
     }
 
-    /// Without register accesses or mapper IRQs, only NMI can wake the CPU.
-    pub(crate) fn idle_deadline(&self) -> u32 {
-        if self.ppudead == 0 && self.dots < NMI_DOT {
-            NMI_DOT
-        } else {
-            self.frame_dots()
+    /// With no intervening I/O, the CPU only needs to stop for NMI,
+    /// mapper IRQ clocks and the frame boundary. Schedule even masked
+    /// clocks: intervening instructions can enable rendering or IRQs.
+    pub(crate) fn cpu_deadline(&self, cart: &Cartridge) -> u32 {
+        let end = self.frame_dots();
+        if self.ppudead != 0 {
+            return end;
         }
+        if self.dots < NMI_DOT {
+            return NMI_DOT;
+        }
+        let first = match cart.mapper() {
+            4 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
+            4 => self.vis_base() + IRQ_DOT,
+            5 => self.vis_base() + LINE_HOOK_DOT,
+            _ => return end,
+        };
+        if self.dots < first {
+            return first;
+        }
+        let elapsed = (self.dots - first) % DOTS_PER_LINE;
+        (self.dots - elapsed + DOTS_PER_LINE).min(end)
     }
 
     /// Earliest scheduled event after the current dot, or the frame end.
@@ -416,7 +435,7 @@ impl Ppu {
                 self.fire_hook(cart);
             }
             ADDR_RELOAD => self.start_visible(),
-            _ => self.fire_line_event(cart),
+            _ => {}
         }
     }
 
@@ -444,24 +463,41 @@ impl Ppu {
         self.arm(ADDR_RELOAD as i32);
     }
 
-    fn fire_line_event(&mut self, cart: &mut Cartridge) {
+    /// Run the visible events reached in this line in dot order. A CPU
+    /// access can split the line anywhere; resume at the first unspent dot.
+    fn advance_line_events(&mut self, target: u32, cart: &mut Cartridge) -> u32 {
         let rel = self.dots - self.vis_base();
         let n = (rel / DOTS_PER_LINE) as usize;
-        match rel % DOTS_PER_LINE {
-            LINE_HOOK_DOT => {
-                if self.rendering() {
-                    cart.line_start_hook(n);
-                }
-            }
-            RENDER_DOT => {
-                self.raster.hook_pending = self.hook_enabled();
-                self.finish_line(n, cart);
-            }
-            HRELOAD_DOT => self.reload_horizontal(),
-            IRQ_DOT => self.fire_hook(cart),
-            ARM_DOT => self.advance_line(n),
-            _ => {}
+        let off = rel % DOTS_PER_LINE;
+        let start = self.dots - off;
+        if off == LINE_HOOK_DOT && self.rendering() {
+            cart.line_start_hook(n);
         }
+        if target < start + RENDER_DOT {
+            return start + RENDER_DOT;
+        }
+        if off <= RENDER_DOT {
+            self.raster.hook_pending = self.hook_enabled();
+            self.finish_line(n, cart);
+        }
+        if target < start + HRELOAD_DOT {
+            return start + HRELOAD_DOT;
+        }
+        if off <= HRELOAD_DOT {
+            self.reload_horizontal();
+        }
+        if target < start + IRQ_DOT {
+            return start + IRQ_DOT;
+        }
+        if off <= IRQ_DOT {
+            self.fire_hook(cart);
+        }
+        if target < start + ARM_DOT {
+            return start + ARM_DOT;
+        }
+        self.dots = start + ARM_DOT;
+        self.advance_line(n);
+        start + DOTS_PER_LINE
     }
 
     fn end_frame(&mut self, cart: &mut Cartridge) {
@@ -993,7 +1029,20 @@ impl Ppu {
         }
     }
 
-    /// `$2004` write, also the path every OAM DMA byte takes.
+    /// Internal RAM has no read side effects, and no PPU event intervenes
+    /// during DMA. A full page wraps both OAM counters to their initial values.
+    pub(crate) fn transfer_oam(&mut self, bytes: &[u8; 256]) {
+        self.gen_latch = bytes[255];
+        if self.oam_addr == 0 && self.oam_layout == 0 {
+            self.oam = *bytes;
+        } else {
+            for &byte in bytes {
+                self.write_oam(byte);
+            }
+        }
+    }
+
+    /// Single `$2004` write.
     pub fn write_oam(&mut self, v: u8) {
         if self.oam_layout >= 8 {
             if self.oam_addr >= 8 {

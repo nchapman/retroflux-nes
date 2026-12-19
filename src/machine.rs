@@ -295,6 +295,8 @@ impl Machine {
             total_dots: self.total_dots,
             frame_end_ts: self.frame_end_ts,
             poll_devices: true,
+            ppu_event: u32::MAX,
+            completed_ts: 0,
         }
     }
 }
@@ -336,14 +338,18 @@ struct BusView<'a> {
     frame_end_ts: u64,
     // Only I/O and device events can change the external interrupt lines.
     poll_devices: bool,
+    // First unprocessed PPU dot and timestamp of the last completed step.
+    // Both are local to this frame's execution, not snapshot state.
+    ppu_event: u32,
+    completed_ts: u64,
 }
 
 impl BusView<'_> {
-    // The CPU timestamps all register accesses directly. Between PPU events
-    // no other observer needs the intermediate dot counter.
+    // Advance the raster at CPU-visible deadlines and before device access.
+    // The single-step test path instead advances after every instruction.
     fn execute<const FAST: bool>(&mut self, cpu: &mut Cpu) -> bool {
-        let mut event = self.ppu.deadline();
-        let mut next = (self.total_dots + u64::from(event)).div_ceil(3);
+        self.ppu_event = self.ppu.deadline();
+        let mut next = self.wake();
         for _ in 0..200_000 {
             if !FAST || self.poll_devices {
                 cpu.nmi_pending |= std::mem::take(&mut self.ppu.nmi_edge);
@@ -357,7 +363,7 @@ impl BusView<'_> {
             if !FAST || self.poll_devices {
                 cpu.ts += u64::from(std::mem::take(self.apu_dma));
                 if let Some(page) = self.oam_dma.take() {
-                    self.run_oam_dma(page, cpu.ts);
+                    self.run_oam_dma::<FAST>(page, cpu.ts);
                     cpu.ts += 512;
                 }
             }
@@ -365,16 +371,40 @@ impl BusView<'_> {
                 self.idle(cpu, next);
             }
             if !FAST || cpu.ts >= next {
-                let Some(upcoming) = self.ppu.advance_from(event, self.dots(cpu.ts), self.cart)
+                let Some(upcoming) =
+                    self.ppu
+                        .advance_from(self.ppu_event, self.dots(cpu.ts), self.cart)
                 else {
                     return true;
                 };
                 self.poll_devices = true;
-                event = upcoming;
-                next = (self.total_dots + u64::from(event)).div_ceil(3);
+                self.ppu_event = upcoming;
+                next = self.wake();
+            }
+            // No completed step before the first fetch, even if DMA carried
+            // the CPU timestamp into this frame.
+            if FAST {
+                self.completed_ts = cpu.ts;
             }
         }
         false
+    }
+
+    fn wake(&self) -> u64 {
+        let event = self.ppu.cpu_deadline(self.cart);
+        (self.total_dots + u64::from(event)).div_ceil(3)
+    }
+
+    // The reference runs all bus operations of a CPU step before it
+    // processes that step's PPU events, including DMA and page penalties.
+    fn catch_up(&mut self) {
+        let dots = self.dots(self.completed_ts);
+        if dots >= self.ppu_event {
+            self.ppu_event = self
+                .ppu
+                .advance_from(self.ppu_event, dots, self.cart)
+                .unwrap_or(u32::MAX);
+        }
     }
 
     fn idle(&mut self, cpu: &mut Cpu, next: u64) {
@@ -389,10 +419,10 @@ impl BusView<'_> {
             [0xad | 0x2c, 2, 0x20, ..] => self.ppu.stable_status(self.cart),
             _ => None,
         };
-        let wake = if status.is_some() || matches!(self.cart.mapper(), 4 | 5) {
-            next
+        let wake = if status.is_some() {
+            (self.total_dots + u64::from(self.ppu_event)).div_ceil(3)
         } else {
-            (self.total_dots + u64::from(self.ppu.idle_deadline())).div_ceil(3)
+            next
         };
         let hook = cpu.hook_ts;
         let deadline = wake.min(hook + u64::from(self.apu.until_hook()));
@@ -402,7 +432,14 @@ impl BusView<'_> {
     }
 
     /// OAM DMA: 256 alternating read/write cycles through $2004.
-    fn run_oam_dma(&mut self, page: u8, start: u64) {
+    fn run_oam_dma<const FAST: bool>(&mut self, page: u8, start: u64) {
+        if FAST && page < 0x20 {
+            self.catch_up();
+            let bytes = &self.ram.as_chunks::<256>().0[usize::from(page & 7)];
+            self.ppu.transfer_oam(bytes);
+            *self.open_bus = bytes[255];
+            return;
+        }
         let base = (page as u16) << 8;
         for i in 0..256u16 {
             let ts = start + 1 + u64::from(i) * 2;
@@ -417,6 +454,7 @@ impl BusView<'_> {
     #[inline(never)]
     fn read_device(&mut self, addr: u16, ts: u64) -> u8 {
         self.poll_devices = true;
+        self.catch_up();
         match addr {
             0x2000..=0x3fff => self.ppu.read(addr, self.dots(ts), self.cart),
             0x4016 | 0x4017 => {
@@ -468,13 +506,12 @@ impl Bus for BusView<'_> {
     }
 
     fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
-        let per_ts = (ts - self.frame_end_ts) as u32;
-        if cycles >= self.apu.until_hook() {
-            self.poll_devices = true;
+        if !self.apu.accumulate(cycles) {
+            return 0;
         }
-        let cart = &self.cart;
-        self.apu
-            .sound_tick(cycles, per_ts, &mut |a| cart.cpu_read(a))
+        self.poll_devices = true;
+        let per_ts = (ts - self.frame_end_ts) as u32;
+        self.apu.sync(per_ts, &mut |a| self.cart.cpu_read(a))
     }
 }
 
@@ -487,6 +524,7 @@ impl BusView<'_> {
     #[inline(never)]
     fn write_device(&mut self, addr: u16, value: u8, ts: u64) {
         self.poll_devices = true;
+        self.catch_up();
         match addr {
             0x2000..=0x3fff => self.ppu.write(addr, value, self.dots(ts), self.cart),
             0x4014 => *self.oam_dma = Some(value),
@@ -963,6 +1001,64 @@ mod tests {
                 assert_eq!(format!("{:?}", fast.samples), format!("{:?}", slow.samples));
             }
         }
+    }
+
+    #[test]
+    fn deferred_raster_matches_per_instruction_io_and_chr_switches() {
+        let mut rom = cnrom_rom();
+        let code = [
+            0xa9, 0x1e, 0x8d, 1, 0x20, // enable rendering
+            0xa2, 0x0b, 0xca, 0xd0, 0xfd, // delay across raster events
+            0xad, 2, 0x20, 0x85, 0x10, // save status and clear the scroll latch
+            0xc8, 0x8c, 5, 0x20, // vary fine/coarse X
+            0x8c, 0, 0x80, // switch CHR banks mid-line
+            0x4c, 5, 0x80,
+        ];
+        rom.prg[..code.len()].copy_from_slice(&code);
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        let mut fast = Machine::new(&rom).unwrap();
+        fast.ppu.vram.fill(1);
+        fast.ppu.pal = std::array::from_fn(|i| i as u8);
+        let mut slow = fast.clone();
+        for _ in 0..6 {
+            fast.run_frame();
+            slow.run::<false>();
+            assert_eq!(fast.ppu_frame(), slow.ppu_frame());
+            assert!(fast.snapshot() == slow.snapshot());
+        }
+    }
+
+    #[test]
+    fn ram_dma_matches_bus_transfers_including_mirrors_wrap_and_latches() {
+        let mut fast = Machine::new(&cnrom_rom()).unwrap();
+        fast.ram = std::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+        for (page, addr) in [(0, 0), (0x1f, 0), (9, 2), (0x12, 0xfd), (7, 8)] {
+            fast.bus().write(0x2003, addr, 0);
+            let mut slow = fast.clone();
+            fast.bus().run_oam_dma::<true>(page, 0);
+            slow.bus().run_oam_dma::<false>(page, 0);
+            assert!(
+                fast.snapshot() == slow.snapshot(),
+                "page {page}, OAM {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_read_precedes_ppu_catch_up_after_dma_overran_the_frame() {
+        let mut rom = cnrom_rom();
+        rom.prg[..8].copy_from_slice(&[0xad, 2, 0x20, 0x85, 0x10, 0x4c, 5, 0x80]);
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        let mut m = Machine::new(&rom).unwrap();
+        m.run_frame();
+        m.run_frame();
+        // An OAM transfer finishing 140 cycles into the next frame leaves
+        // the CPU past vblank set, but the PPU still at frame dot zero.
+        m.cpu.pc = 0x8000;
+        m.cpu.ts += 140;
+        m.frame_end_ts = m.cpu.ts;
+        m.run_frame();
+        assert_eq!(m.ram[0x10] & 0x80, 0);
     }
 
     #[test]

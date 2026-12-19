@@ -129,6 +129,28 @@ fn cached_rows_match_fresh_fetches_across_scroll_ram_and_palette_changes() {
 }
 
 #[test]
+fn full_row_fetches_match_scalar_shifters_for_every_horizontal_start() {
+    let mut cart = patterned_cart();
+    let mut p = Ppu::power();
+    p.vram = std::array::from_fn(|i| (i * 19 + i / 7) as u8);
+    p.pal = std::array::from_fn(|i| i as u8);
+    p.mask = 0x0a;
+    for x in 0..64u16 {
+        p.arm(0);
+        p.refresh_addr = (x & 31) | ((x & 32) << 5) | ((x & 7) << 12) | (x & 3) << 5;
+        p.x_offset = (x & 7) as u8;
+        p.ctrl = (x & 0x10) as u8;
+        let mut exact = p.clone();
+        scalar_span(&mut exact, 0, TILES, &cart);
+        p.finish_background(&mut cart);
+        assert_eq!(p.raster.bg, exact.raster.bg, "start {x}");
+        assert_eq!(p.refresh_addr, exact.refresh_addr);
+        assert_eq!(p.raster.pshift, exact.raster.pshift);
+        assert_eq!(p.raster.atlatch, exact.raster.atlatch);
+    }
+}
+
+#[test]
 fn cached_row_sees_a_single_wrapped_tile_edit() {
     let mut bytes = vec![0; 16 + 0x4000];
     bytes[..7].copy_from_slice(b"NES\x1a\x01\x00\x01"); // vertical mirroring

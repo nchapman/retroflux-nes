@@ -698,7 +698,7 @@ impl Apu {
     /// Apply the CPU cycles accumulated since the last sound hook at per-frame
     /// timestamp `ts`, as the reference does before `$4015`/`$4017` writes and
     /// at the end of each frame. Returns any DMC DMA stall cycles.
-    fn sync(&mut self, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
+    pub(crate) fn sync(&mut self, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
         let c = std::mem::take(&mut self.acc);
         self.hook(c, ts, prg)
     }
@@ -878,12 +878,17 @@ impl Apu {
     /// Sound hook at a CPU instruction boundary. `ts` is the per-frame CPU
     /// timestamp; `prg` reads cartridge PRG for DMC DMA. Returns DMA cycles.
     pub fn sound_tick(&mut self, cycles: u32, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
-        self.acc += cycles;
-        if self.acc < self.next_hook {
-            return 0;
+        if self.accumulate(cycles) {
+            self.sync(ts, prg)
+        } else {
+            0
         }
-        let c = std::mem::take(&mut self.acc);
-        self.hook(c, ts, prg)
+    }
+
+    #[inline]
+    pub(crate) fn accumulate(&mut self, cycles: u32) -> bool {
+        self.acc += cycles;
+        self.acc >= self.next_hook
     }
 
     /// Applies `c` pending CPU cycles at per-frame timestamp `ts` to the frame

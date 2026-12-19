@@ -18,7 +18,7 @@ struct Inputs {
 struct Row {
     inputs: Inputs,
     generation: u64,
-    pixels: [u8; WIDTH + 8],
+    pixels: [u8; TILES as usize * 8],
     next: u16,
     patterns: [u32; 2],
     latch: u8,
@@ -67,27 +67,7 @@ impl Ppu {
             .as_ref()
             .is_some_and(|row| row.generation == generation && row.inputs == inputs)
         {
-            // Store an unclipped row plus the first lookahead tile so fine X
-            // can move between frames without refetching patterns.
-            self.render_span(0, TILES, cart, 0);
-            let mut pixels = [0; WIDTH + 8];
-            pixels[..WIDTH].copy_from_slice(&self.raster.bg);
-            let [lo, hi] = self.raster.pshift;
-            let tail = tile_pixels(
-                &background_palettes(&self.pal),
-                self.raster.atlatch,
-                lo >> 8,
-                hi >> 8,
-            );
-            pixels[WIDTH..].copy_from_slice(&tail.to_le_bytes());
-            cart.rows.entries[y] = Some(Row {
-                inputs,
-                generation,
-                pixels,
-                next: self.refresh_addr,
-                patterns: self.raster.pshift,
-                latch: self.raster.atlatch,
-            });
+            cart.rows.entries[y] = Some(self.fetch_row(inputs, generation, cart));
         }
         if let Some(row) = &cart.rows.entries[y] {
             let x = usize::from(self.x_offset & 7);
@@ -102,6 +82,43 @@ impl Ppu {
             self.raster.firsttile = TILES;
         }
         self.check_sprite_hit(super::LINE_END);
+    }
+
+    // The key already holds both nametable rows in fetch order. Walk that
+    // 64-tile ring directly and keep both lookahead tiles in the shifters.
+    fn fetch_row(&self, inputs: Inputs, generation: u64, cart: &Cartridge) -> Row {
+        let addr = inputs.addr;
+        let first = usize::from(addr & 31);
+        let fine_y = (addr >> 12) & 7;
+        let attr_y = (addr >> 4) & 4;
+        let palettes = background_palettes(&self.pal);
+        let chr = cart.chr_image();
+        let mut pixels = [0; TILES as usize * 8];
+        let mut patterns = [0; 2];
+        let mut latch = 0;
+        for (i, dst) in pixels.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let x = (first + i) & 63;
+            let tile = inputs.tiles.as_flattened()[x];
+            let attr = inputs.attributes.as_flattened()[x >> 2];
+            let cc = (attr >> (attr_y | (x as u16 & 2))) & 3;
+            let base = inputs.banks[usize::from(tile >> 6)];
+            let offset = base | (usize::from(tile & 63) << 4) | usize::from(fine_y);
+            let (lo, hi) = (chr[offset], chr[offset | 8]);
+            *dst = tile_pixels(&palettes, cc, u32::from(lo), u32::from(hi)).to_le_bytes();
+            patterns[0] = (patterns[0] << 8) | u32::from(lo);
+            patterns[1] = (patterns[1] << 8) | u32::from(hi);
+            latch = (latch >> 2) | (cc << 2);
+        }
+        let end = first as u16 + TILES as u16;
+        let next = ((addr & !31) | (end & 31)) ^ ((end & 32) << 5);
+        Row {
+            inputs,
+            generation,
+            pixels,
+            next,
+            patterns,
+            latch,
+        }
     }
 
     fn row_inputs(&self, cart: &Cartridge) -> Inputs {

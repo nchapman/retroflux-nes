@@ -172,6 +172,30 @@ impl Cpu {
     #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
         let start = self.ts;
+        if (self.reset_pending
+            | self.nmi_delayed
+            | self.nmi_pending
+            | (self.irq_line & (self.p & I == 0)))
+            && self.service_interrupt(bus)
+        {
+            return (self.ts - start) as u32;
+        }
+        let op = bus.read(self.pc, self.ts);
+        let base = CYC[op as usize] as u64;
+        self.ts += base;
+        let temp = self.ts.saturating_sub(self.hook_ts);
+        self.hook_ts = self.ts;
+        let dma = bus.sound_tick(temp as u32, self.ts);
+        if dma != 0 {
+            self.ts += dma as u64;
+        }
+        self.pc = self.pc.wrapping_add(1);
+        self.exec(op, bus);
+        (self.ts - start) as u32
+    }
+
+    #[inline(never)]
+    fn service_interrupt(&mut self, bus: &mut impl Bus) -> bool {
         if self.reset_pending {
             let lo = bus.read(0xfffc, self.ts) as u16;
             let hi = bus.read(0xfffd, self.ts) as u16;
@@ -182,7 +206,7 @@ impl Cpu {
             self.nmi_pending = false;
             self.nmi_delayed = false;
             self.reset_pending = false;
-            return (self.ts - start) as u32;
+            return true;
         }
         if self.nmi_delayed {
             // Converted to a plain NMI request; the instruction still executes.
@@ -191,21 +215,12 @@ impl Cpu {
         } else if !self.jammed && self.nmi_pending {
             self.nmi_pending = false;
             self.interrupt(bus, 0xfffa);
-            return (self.ts - start) as u32;
+            return true;
         } else if !self.jammed && self.irq_line && self.p & I == 0 {
             self.interrupt(bus, 0xfffe);
-            return (self.ts - start) as u32;
+            return true;
         }
-        let op = bus.read(self.pc, self.ts);
-        let base = CYC[op as usize] as u64;
-        self.ts += base;
-        let temp = self.ts.saturating_sub(self.hook_ts);
-        self.hook_ts = self.ts;
-        let dma = bus.sound_tick(temp as u32, self.ts);
-        self.ts += dma as u64;
-        self.pc = self.pc.wrapping_add(1);
-        self.exec(op, bus);
-        (self.ts - start) as u32
+        false
     }
 
     #[inline(always)]

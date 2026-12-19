@@ -1020,7 +1020,7 @@ impl Cartridge {
     }
 
     /// The CHR image: ROM, or RAM when there is none.
-    fn chr_image(&self) -> &[u8] {
+    pub(crate) fn chr_image(&self) -> &[u8] {
         if self.chr.is_empty() {
             &self.chr_ram
         } else {

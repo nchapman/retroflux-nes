@@ -250,7 +250,9 @@ impl Cpu {
     }
 
     fn zpi(&mut self, bus: &mut impl Bus, index: u8) -> u16 {
-        self.fetch(bus).wrapping_add(index) as u16
+        let base = self.fetch(bus);
+        bus.read(base as u16, self.ts);
+        base.wrapping_add(index) as u16
     }
 
     /// Absolute indexed for reads: page cross adds a cycle and a dummy read.
@@ -286,7 +288,7 @@ impl Cpu {
     }
 
     fn ix(&mut self, bus: &mut impl Bus) -> u16 {
-        let ptr = self.fetch(bus).wrapping_add(self.x);
+        let ptr = self.zpi(bus, self.x) as u8;
         let lo = bus.read(ptr as u16, self.ts) as u16;
         let hi = bus.read(ptr.wrapping_add(1) as u16, self.ts) as u16;
         lo | (hi << 8)
@@ -305,14 +307,14 @@ impl Cpu {
         addr
     }
 
-    fn iy_wr(&mut self, bus: &mut impl Bus) -> u16 {
+    fn iy_base(&mut self, bus: &mut impl Bus) -> (u16, u16) {
         let ptr = self.fetch(bus);
         let lo = bus.read(ptr as u16, self.ts) as u16;
         let hi = bus.read(ptr.wrapping_add(1) as u16, self.ts) as u16;
         let base = lo | (hi << 8);
         let addr = base.wrapping_add(self.y as u16);
         bus.read((addr & 0x00ff) | (base & 0xff00), self.ts);
-        addr
+        (base, addr)
     }
 
     fn branch(&mut self, bus: &mut impl Bus, cond: bool) {
@@ -605,7 +607,7 @@ impl Cpu {
             0 => self.ix(bus),
             1 => self.zp(bus),
             3 => self.abs(bus),
-            4 => self.iy_wr(bus),
+            4 => self.iy_base(bus).1,
             5 => {
                 let idx = if y { self.y } else { self.x };
                 self.zpi(bus, idx)
@@ -812,7 +814,7 @@ impl Cpu {
             self.zp(bus)
         };
         match aaa {
-            1 => {
+            1 if bbb == 1 => {
                 let x = bus.read(addr, self.ts);
                 self.bit(x);
             }
@@ -821,11 +823,11 @@ impl Cpu {
                 let x = bus.read(addr, self.ts);
                 self.ldy(x);
             }
-            6 => {
+            6 if bbb == 1 => {
                 let x = bus.read(addr, self.ts);
                 self.cmp_reg(self.y, x);
             }
-            7 => {
+            7 if bbb == 1 => {
                 let x = bus.read(addr, self.ts);
                 self.cmp_reg(self.x, x);
             }
@@ -972,30 +974,27 @@ impl Cpu {
             }
         }
     }
-    /// Write-mode effective address for the unofficial group.
-    fn unoff_wr(&mut self, bbb: u8, bus: &mut impl Bus) -> u16 {
-        match bbb {
-            0 => self.ix(bus),
-            1 => self.zp(bus),
-            3 => self.abs(bus),
-            4 => self.iy_wr(bus),
-            5 => self.zpi(bus, self.x),
-            6 => self.abi_wr(bus, self.y),
-            _ => self.abi_wr(bus, self.x),
-        }
-    }
 
-    /// Read-mode effective address for the unofficial group.
-    fn unoff_rd(&mut self, bbb: u8, bus: &mut impl Bus) -> u16 {
-        match bbb {
-            0 => self.ix(bus),
-            1 => self.zp(bus),
-            3 => self.abs(bus),
-            4 => self.iy_rd(bus),
-            5 => self.zpi(bus, self.x),
-            6 => self.abi_rd(bus, self.y),
-            _ => self.abi_rd(bus, self.x),
-        }
+    /// SAX shares STX addressing. AHX and TAS also mask the stored byte
+    /// with the unindexed page plus one, as for SHX and SHY.
+    fn unoff_store(&mut self, bbb: u8, bus: &mut impl Bus) {
+        let value = self.a & self.x;
+        let (base, addr) = match bbb {
+            4 => self.iy_base(bus), // AHX (zp),Y
+            6 | 7 => {
+                if bbb == 6 {
+                    // TAS abs,Y
+                    self.s = value;
+                }
+                self.abi_base(bus, self.y)
+            }
+            _ => {
+                let addr = self.rmw_addr(bbb, bus, true);
+                self.store(bus, addr, value);
+                return;
+            }
+        };
+        self.store(bus, addr, value & ((base >> 8) as u8).wrapping_add(1));
     }
 
     /// Immediate-mode unofficial operations (bbb=2).
@@ -1025,7 +1024,7 @@ impl Cpu {
                 self.set_zn(r);
                 self.p &= !(C | V);
                 self.p |= (r >> 6) & 1;
-                self.p |= ((r >> 6) ^ (r >> 5)) & 1;
+                self.p |= (r ^ (r << 1)) & V;
             }
             4 => {
                 // XAA (unstable): A <- A & X & imm
@@ -1060,16 +1059,22 @@ impl Cpu {
             return;
         }
         if aaa == 4 {
-            // SAX: store A & X, flags untouched
-            let addr = self.unoff_wr(bbb, bus);
-            let v = self.a & self.x;
-            self.store(bus, addr, v);
+            self.unoff_store(bbb, bus);
             return;
         }
         if aaa == 5 {
-            // LAX: load A and X
-            let addr = self.unoff_rd(bbb, bus);
-            let x = bus.read(addr, self.ts);
+            // LAX uses Y for both directly indexed modes. LAS also masks
+            // the loaded byte with S and copies the result back to S.
+            let addr = match bbb {
+                4 => self.iy_rd(bus),
+                6 | 7 => self.abi_rd(bus, self.y),
+                _ => self.rmw_addr(bbb, bus, true),
+            };
+            let mut x = bus.read(addr, self.ts);
+            if bbb == 6 {
+                x &= self.s;
+                self.s = x;
+            }
             self.a = x;
             self.x = x;
             self.set_zn(x);
@@ -1083,7 +1088,7 @@ impl Cpu {
             6 => 4,
             _ => 5,
         };
-        let addr = self.unoff_wr(bbb, bus);
+        let addr = self.rmw_addr(bbb, bus, false);
         self.rmw_unoff(bus, addr, kind);
     }
 }

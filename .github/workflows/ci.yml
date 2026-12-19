@@ -28,6 +28,7 @@ jobs:
           cache: false
 
       - run: mise run check
+      - run: mise run conformance
       - name: Require 90% native line coverage
         run: |
           mise exec -- rustup component add llvm-tools-preview

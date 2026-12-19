@@ -34,13 +34,14 @@ def main():
             sys.exit('Malformed cargo tree output; cannot review export dependencies')
         name = package.split()[0]
         packages.add(name)
-        if name not in {core, export} and expression not in REVIEWED:
+        allowed = {'GPL-2.0-only'} if name in {core, export} else REVIEWED
+        if expression not in allowed:
             unknown.add(f'{name}: {expression or "no license declared"}')
     if not {core, export, 'retroflux-libretro-export'} <= packages:
         sys.exit('Incomplete export graph')
     if unknown:
         sys.exit('Review export dependency licenses: ' + ', '.join(sorted(unknown)))
-    print('Export dependency expressions reviewed; core distribution rights still require review.')
+    print('Export license expressions match policy; review native dependencies and notices separately.')
 
 
 if __name__ == '__main__':

@@ -6,13 +6,13 @@ unmaintained = "all"
 include-dev = true
 allow = ["MIT", "Apache-2.0", "ISC", "Zlib", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
 exceptions = [
+    { crate = "retroflux-nes", allow = ["GPL-2.0-only"] },
+    { crate = "retroflux-nes-libretro", allow = ["GPL-2.0-only"] },
+    { crate = "retroflux-nes-export-host", allow = ["GPL-2.0-only"] },
     { crate = "triple_buffer", allow = ["MPL-2.0"] },
 ]
 
-# No distribution license chosen. This also skips unpublished SDK crates;
-# review both before distribution. Do not treat this check as clearance.
-[licenses.private]
-ignore = true
+# tools/audit_export.py imposes a stricter policy on the shipped graph.
 
 [bans]
 multiple-versions-include-dev = true

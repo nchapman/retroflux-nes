@@ -29,6 +29,17 @@ mod tests {
     use retroflux_test_host::TestHost;
 
     #[test]
+    fn snapshots_reject_bad_magic_and_keep_newer_battery_data() {
+        use retroflux_test_host::conformance::{Checks, Frame};
+
+        let rom = fixture::counter_rom();
+        let frames = [Frame::default(); 20];
+        let checks = Checks::<Core>::new(Content::Bytes(&rom), &frames).with_state();
+        checks.rejects_corruption(5, |bytes| bytes[0] ^= 1).unwrap();
+        checks.restore_with_newer_persistence(5, 15).unwrap();
+    }
+
+    #[test]
     fn counter_updates_save_ram_and_delivers_video_and_audio() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("counter.nes");

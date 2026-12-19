@@ -3,7 +3,7 @@
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
 `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/5d6e7f2be989b924834b4b35845e7ab20bca9784/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/e8c98aa305e39868ea3544d657259e9fe623817a/CORE_SDK.md),
 and `libretro/` exports the same implementation; `tests/parity.rs` runs both
 side by side. No ROM or reference is required for `mise run check`.
 
@@ -101,6 +101,10 @@ Keep binaries, firmware, content, saves, recordings and credentials private.
 Loading a core runs native code; use only trusted libraries.
 See [gameplay verification](suites/gameplay/README.md) for project commands.
 
-Distribution is blocked pending an emulator license and review of dependencies,
-reference build provenance and redistribution rights. `NOTICE-Retroflux` covers
-only the Retroflux starter material. Cargo publishing is disabled.
+## License
+
+Retroflux NES is free software under the [GNU General Public License,
+version 2 only](LICENSE) (`GPL-2.0-only`), without warranty. The original
+Retroflux starter material retains its [MIT notice](NOTICE-Retroflux).
+See [provenance](PLAN.md#provenance) and [binary release gates](RELEASE.md).
+No reference core, game image or gameplay recording is included.

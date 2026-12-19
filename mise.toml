@@ -9,7 +9,7 @@ run = "sh tools/lab.sh"
 run = "cargo build --locked --workspace"
 
 [tasks.conformance]
-description = "Exercise the trusted host export and generate RetroArch metadata (set RETROFLUX_LAB)"
+description = "Exercise the trusted host export and generate RetroArch metadata with Lab"
 run = "python3 -B tools/conformance.py"
 
 [tasks.test]

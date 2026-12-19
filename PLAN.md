@@ -18,7 +18,7 @@ AV settings and termination at every step.
   output on the pinned core before implementing them. Compare observations
   from small test cartridges; don't translate reference code. Prioritize the
   first observable difference, not internal resemblance to the reference.
-- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/5d6e7f2be989b924834b4b35845e7ab20bca9784/docs/authoring-patterns.md)
+- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/e8c98aa305e39868ea3544d657259e9fe623817a/docs/authoring-patterns.md)
   for inspection, state codecs and conformance. Keep NES timing, mixing and
   mapping local. Introduce optional helpers only when their behavior fits.
 
@@ -129,6 +129,13 @@ itself proves only that the inputs reproduce. See [gameplay verification](suites
 The macOS ARM64 build of [FCEUmm](https://github.com/libretro/libretro-fceumm)
 reports `(SVN) fb919fb`. [Project metadata](retroflux.toml)
 pins the binary SHA-256; the private lock pins effective options. Source review
-is architectural only. Record exact build provenance and resolve licensing
-before distributing any artifacts; source revision alone is not a reproducible
-build. Keep private assets and raw traces out of Git.
+is architectural only. FCEUmm is an external behavioral oracle, not linked
+into the core or supplied here. The [output tables](src/tables.rs) record
+measured responses, not reference source. The [probe generator](tools/measure/makeroms.py)
+constructs original cartridges to exercise palette and emphasis settings;
+the [measurement host](tools/measure/libretro_host.py) collects video,
+audio and timing from a separately supplied trusted library.
+
+Keep private assets and raw traces out of Git. Record exact build provenance
+and review native dependencies before shipping binaries; a source revision
+alone is not a reproducible build.

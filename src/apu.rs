@@ -495,6 +495,10 @@ impl Apu {
         let amp0 = self.noise_level();
         let mut noiseout = if (self.nreg >> 14) & 1 == 0 { amp0 } else { 0 };
         let nshift = if self.noise_short { 8 } else { 13 };
+        if inie_n != 0 && amp0 == 0 {
+            self.advance_silent_noise((end - start) as u32, nshift);
+            inie_n = 0;
+        }
         let mut totalout = wl2((self.tcout + noiseout as u8 + self.dmc) as usize);
         if inie_t == 0 && inie_n == 0 {
             self.add_run(start as u32, (end - start) as u32, totalout);
@@ -537,6 +541,24 @@ impl Apu {
                 self.nreg = ((self.nreg << 1) + feedback) & 0x7fff;
                 noiseout = if (self.nreg >> 14) & 1 == 0 { amp0 } else { 0 };
                 totalout = wl2((self.tcout + noiseout as u8 + self.dmc) as usize);
+            }
+        }
+    }
+
+    // A zero envelope silences the mixer but not the timer or shift register.
+    fn advance_silent_noise(&mut self, ticks: u32, nshift: u32) {
+        self.noiseacc -= i64::from(ticks) * NESINCSIZE;
+        if self.noiseacc <= 0 {
+            let period = i64::from(NOISE_TABLE[self.noise_period as usize]) << 17;
+            let mut steps = 1 - self.noiseacc / period;
+            self.noiseacc += steps * period;
+            // Both taps are at least eight bits from the input. None of
+            // the next eight feedback bits depend on one another.
+            while steps > 0 {
+                let count = steps.min(8);
+                let feedback = ((self.nreg << (14 - nshift)) ^ self.nreg) & 0x7fff;
+                self.nreg = ((self.nreg << count) & 0x7fff) | (feedback >> (15 - count));
+                steps -= count;
             }
         }
     }
@@ -994,6 +1016,42 @@ mod tests {
 
     fn first_sound(samples: &[i16]) -> Option<usize> {
         samples.iter().position(|&s| s != 0)
+    }
+
+    #[test]
+    fn silent_noise_matches_individual_timer_ticks_at_every_period() {
+        for short in [false, true] {
+            for (index, &cycles) in NOISE_TABLE.iter().enumerate() {
+                let mut apu = Apu::power();
+                apu.noise_short = short;
+                apu.noise_period = index as u8;
+                apu.tnd_enabled = 8;
+                apu.noise_len = 1;
+                apu.psg[12] = 0x10;
+                apu.noiseacc = NESINCSIZE;
+                let mut reg = apu.nreg;
+                let mut timer = apu.noiseacc;
+                let mut clock = 0;
+                for ts in [3, 4, 16, 37, 234, 581, 1000, 29_780] {
+                    apu.flush_tnd(ts);
+                    while clock < (u64::from(ts) << 16) / SOUNDTSINC {
+                        clock += 1;
+                        timer -= NESINCSIZE;
+                        while timer <= 0 {
+                            timer += i64::from(cycles) << 17;
+                            let tap = if short { 8 } else { 13 };
+                            let bit = (reg >> 14 ^ reg >> tap) & 1;
+                            reg = (reg << 1 | bit) & 0x7fff;
+                        }
+                    }
+                    assert_eq!(
+                        (apu.noiseacc, apu.nreg),
+                        (timer, reg),
+                        "{short} {cycles} {ts}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

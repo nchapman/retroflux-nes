@@ -176,6 +176,27 @@ fn cached_row_sees_a_single_wrapped_tile_edit() {
 }
 
 #[test]
+fn sprite_selection_tracks_oam_writes_dma_and_midframe_height_changes() {
+    let mut cart = patterned_cart();
+    let mut p = Ppu::power();
+    p.transfer_oam(&[255; 256]);
+    p.fetch_sprites(0, &cart);
+    assert_eq!(p.raster.numsprites, 0);
+    p.write_oam(0);
+    p.fetch_sprites(7, &cart);
+    assert!(p.raster.blurp);
+    p.fetch_sprites(8, &cart);
+    assert_eq!(p.raster.numsprites, 0);
+    p.ctrl = 0x20;
+    p.fetch_sprites(15, &cart);
+    assert_eq!(p.raster.numsprites, 1);
+    p.write(0x2003, 0, 0, &mut cart);
+    p.transfer_oam(&[255; 256]);
+    p.fetch_sprites(15, &cart);
+    assert_eq!(p.raster.numsprites, 0);
+}
+
+#[test]
 fn sprite_selection_matches_ordered_oam_scan() {
     let cart = patterned_cart();
     let mut p = Ppu::power();

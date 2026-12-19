@@ -90,7 +90,9 @@ pub struct Ppu {
     /// Palette mirrors at $3F04/$3F08/$3F0C, kept apart from the backdrop copies.
     pub upal: [u8; 3],
     /// OAM.
-    pub oam: [u8; 256],
+    oam: [u8; 256],
+    // Derived from OAM only. Pad beyond Y=255 so offscreen sprites never wrap.
+    sprite_rows: Option<[u64; 256 + 8]>,
     /// Odd-frame toggle: odd live frames are one dot shorter.
     pub kook: u8,
     /// Warm-up frames still to run without vblank flag, NMI or drawing.
@@ -114,7 +116,7 @@ pub struct Ppu {
     raster: Raster,
     // Host output is absent from snapshots. Only a complete machine frame
     // can establish that the previous RGB buffer matches its index rows.
-    pub(crate) rgb_valid: bool,
+    rgb_valid: bool,
     unchanged: [bool; LINES],
 }
 
@@ -236,6 +238,7 @@ impl Ppu {
             frame: vec![0; WIDTH * HEIGHT],
             pixels: vec![0; 256 * LINES],
             emph_lines: [0; LINES],
+            sprite_rows: None,
             rgb_valid: false,
             unchanged: [false; LINES],
             raster: Raster {
@@ -639,6 +642,12 @@ impl Ppu {
         self.emph_lines[n] = self.mask >> 5;
     }
 
+    /// A snapshot contains neither the host image nor the OAM index.
+    pub(crate) fn invalidate_caches(&mut self) {
+        self.rgb_valid = false;
+        self.sprite_rows = None;
+    }
+
     fn convert(&mut self) {
         for (y, dst) in self
             .frame
@@ -820,31 +829,36 @@ impl Ppu {
         self.raster.blurp = false;
         let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
         let vofs = u32::from(self.ctrl & 8 & (((self.ctrl & 0x20) ^ 0x20) >> 2)) << 9;
-        // Let the compiler test all 64 Y coordinates in parallel. Clamp at
-        // line zero: sprites below the screen do not wrap to the top.
-        let first = n.saturating_sub(h - 1) as u8;
-        let span = n as u8 - first;
         let entries = self.oam.as_chunks::<4>().0;
-        let mut visible = [0u8; 64];
-        for (hit, entry) in visible.iter_mut().zip(entries) {
-            *hit = u8::from(entry[0].wrapping_sub(first) <= span);
-        }
-        for (group, &flags) in visible.as_chunks::<8>().0.iter().enumerate() {
-            let mut hits = u64::from_le_bytes(flags);
-            while hits != 0 {
-                if self.raster.numsprites == 8 {
-                    self.status |= 0x20;
-                    return;
+        // Bit i denotes sprite i's first eight rows. For tall sprites, also
+        // include the first halves from eight lines ago. A mid-frame size
+        // change therefore needs no rebuild, and low bits retain OAM priority.
+        let rows = self.sprite_rows.get_or_insert_with(|| {
+            let mut rows = [0; 256 + 8];
+            for (i, &[y, ..]) in entries.iter().enumerate() {
+                for mask in &mut rows[usize::from(y)..][..8] {
+                    *mask |= 1u64 << i;
                 }
-                let i = group * 8 + hits.trailing_zeros() as usize / 8;
-                hits &= hits - 1;
-                let [y, tile, attr, x] = entries[i];
-                self.raster.blurp |= i == 0;
-                let row = self.sprite_row(tile, attr, n as u32 - u32::from(y), vofs) as u16;
-                let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
-                self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
-                self.raster.numsprites += 1;
             }
+            rows
+        });
+        let mut hits = rows[n];
+        if h == 16 && n >= 8 {
+            hits |= rows[n - 8];
+        }
+        while hits != 0 {
+            if self.raster.numsprites == 8 {
+                self.status |= 0x20;
+                return;
+            }
+            let i = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let [y, tile, attr, x] = entries[i];
+            self.raster.blurp |= i == 0;
+            let row = self.sprite_row(tile, attr, n as u32 - u32::from(y), vofs) as u16;
+            let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
+            self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
+            self.raster.numsprites += 1;
         }
     }
 
@@ -1034,6 +1048,7 @@ impl Ppu {
     pub(crate) fn transfer_oam(&mut self, bytes: &[u8; 256]) {
         self.gen_latch = bytes[255];
         if self.oam_addr == 0 && self.oam_layout == 0 {
+            self.sprite_rows = None;
             self.oam = *bytes;
         } else {
             for &byte in bytes {
@@ -1044,6 +1059,7 @@ impl Ppu {
 
     /// Single `$2004` write.
     pub fn write_oam(&mut self, v: u8) {
+        self.sprite_rows = None;
         if self.oam_layout >= 8 {
             if self.oam_addr >= 8 {
                 self.oam[self.oam_addr as usize] = v;

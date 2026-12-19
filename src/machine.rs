@@ -216,7 +216,7 @@ impl Machine {
         let mut decoded = self.clone();
         Pack::get(&mut decoded, &mut r)?;
         r.finish()?;
-        decoded.ppu.rgb_valid = false;
+        decoded.ppu.invalidate_caches();
         *self = decoded;
         Ok(())
     }
@@ -297,6 +297,7 @@ impl Machine {
             poll_devices: true,
             ppu_event: u32::MAX,
             completed_ts: 0,
+            operands: None,
         }
     }
 }
@@ -342,6 +343,9 @@ struct BusView<'a> {
     // Both are local to this frame's execution, not snapshot state.
     ppu_event: u32,
     completed_ts: u64,
+    // At most one operand fetch can use the bytes following an opcode.
+    // JSR reads its high byte separately after pushing the return address.
+    operands: Option<[u8; 2]>,
 }
 
 impl BusView<'_> {
@@ -487,8 +491,32 @@ impl Bus for BusView<'_> {
     }
 
     #[inline(always)]
+    fn opcode(&mut self, pc: u16, ts: u64) -> u8 {
+        // Only look ahead within immutable PRG. At a bank edge or in RAM
+        // the ordinary bus reads must see the mapping at each access.
+        if let [op, lo, hi, ..] = *self.cart.code_window(pc) {
+            *self.open_bus = op;
+            self.operands = Some([lo, hi]);
+            op
+        } else {
+            self.operands = None;
+            self.read(pc, ts)
+        }
+    }
+
+    #[inline(always)]
+    fn operand_byte(&mut self, pc: u16, ts: u64) -> u8 {
+        if let Some([lo, _]) = self.operands.take() {
+            *self.open_bus = lo;
+            lo
+        } else {
+            self.read_byte_slow(pc, ts)
+        }
+    }
+
+    #[inline(always)]
     fn operand_word(&mut self, pc: u16, ts: u64) -> u16 {
-        if let [lo, hi, ..] = *self.cart.code_window(pc) {
+        if let Some([lo, hi]) = self.operands.take() {
             *self.open_bus = hi;
             u16::from_le_bytes([lo, hi])
         } else {
@@ -516,6 +544,11 @@ impl Bus for BusView<'_> {
 }
 
 impl BusView<'_> {
+    #[inline(never)]
+    fn read_byte_slow(&mut self, pc: u16, ts: u64) -> u8 {
+        self.read(pc, ts)
+    }
+
     #[inline(never)]
     fn read_word_slow(&mut self, pc: u16, ts: u64) -> u16 {
         u16::from_le_bytes([self.read(pc, ts), self.read(pc.wrapping_add(1), ts)])
@@ -1102,14 +1135,36 @@ mod tests {
     #[test]
     fn operand_words_follow_bank_boundaries_and_drive_the_bus_in_order() {
         let mut rom = cnrom_rom();
-        rom.prg[0x1ffe..=0x2000].copy_from_slice(&[1, 2, 3]);
+        rom.prg[0x1ffd..=0x2000].copy_from_slice(&[0xad, 1, 2, 3]);
         rom.prg[0x7fff] = 4;
         let mut machine = Machine::new(&rom).unwrap();
         let mut bus = machine.bus();
         for (pc, word) in [(0x9ffe, 0x0201), (0x9fff, 0x0302), (0xffff, 0xff04)] {
+            let op = bus.opcode(pc - 1, 0);
+            assert_eq!(bus.read(0x4018, 0), op);
             assert_eq!(bus.operand_word(pc, 0), word);
             assert_eq!(bus.read(0x4018, 0), (word >> 8) as u8);
         }
+    }
+
+    #[test]
+    fn opcode_lookahead_does_not_replace_later_bus_reads() {
+        let mut rom = cnrom_rom();
+        rom.prg[..3].copy_from_slice(&[0x20, 0x34, 0x92]);
+        let mut machine = Machine::new(&rom).unwrap();
+        let mut cpu = Cpu::power();
+        let mut bus = machine.bus();
+        cpu.step(&mut bus);
+        cpu.pc = 0x8000;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9234);
+        assert_eq!(bus.read(0x4018, 0), 0x92);
+        // In RAM, a JSR can overwrite its own high operand via the stack.
+        bus.ram[0x1fb..=0x1fd].copy_from_slice(&[0x20, 0x78, 0xff]);
+        cpu.pc = 0x1fb;
+        cpu.s = 0xfd;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x0178);
     }
 
     #[test]
@@ -1133,7 +1188,7 @@ mod tests {
             assert_eq!(fresh.snapshot(), snap, "restoring reproduces the record");
             let mut original = m.clone();
             original.ppu.frame = fresh.ppu.frame.clone();
-            original.ppu.rgb_valid = false;
+            original.ppu.invalidate_caches();
             original.samples = fresh.samples.clone();
             assert_eq!(
                 format!("{original:?}"),

@@ -18,6 +18,10 @@ impl Cpu {
             return false;
         }
 
+        if let [op @ (0x88 | 0xca | 0xc8 | 0xe8), 0xd0, 0xfd, ..] = *code {
+            return self.skip_counter(op, budget, open_bus);
+        }
+
         let mut next = self.clone();
         let (period, penalty, last) = match *code {
             [0x4c, lo, hi, ..] if u16::from_le_bytes([lo, hi]) == self.pc => (3, 0, hi),
@@ -59,6 +63,41 @@ impl Cpu {
         next.hook_ts = next.ts - penalty;
         *open_bus = last;
         *self = next;
+        true
+    }
+
+    // Fold INX/INY/DEX/DEY followed by BNE back to the register update.
+    // Leave the zero result and fall-through to the normal interpreter.
+    fn skip_counter(&mut self, op: u8, budget: u64, open_bus: &mut u8) -> bool {
+        let increment = matches!(op, 0xc8 | 0xe8);
+        let x = matches!(op, 0xca | 0xe8);
+        let value = if x { self.x } else { self.y };
+        let remaining = if increment {
+            value.wrapping_neg()
+        } else {
+            value
+        };
+        let penalty = 1 + u64::from((self.pc.wrapping_add(3) ^ self.pc) & 0x100 != 0);
+        let period = 4 + penalty;
+        // Starting from zero takes a full 256 iterations.
+        let count = (budget / period).min(u64::from(remaining.wrapping_sub(1)));
+        if count == 0 {
+            return false;
+        }
+        let delta = count as u8;
+        let result = if increment {
+            value.wrapping_add(delta)
+        } else {
+            value.wrapping_sub(delta)
+        };
+        if x {
+            self.ldx(result);
+        } else {
+            self.ldy(result);
+        }
+        self.ts += count * period;
+        self.hook_ts = self.ts - penalty;
+        *open_bus = 0xfd;
         true
     }
 
@@ -189,6 +228,42 @@ mod tests {
                 format!("{expected:?}"),
                 "{code:02x?}"
             );
+        }
+    }
+
+    #[test]
+    fn register_delay_loops_match_steps_through_wrap_and_page_crossings() {
+        for op in [0xca, 0x88, 0xc8, 0xe8] {
+            for pc in [0x8000, 0x80fd, 0xfffd] {
+                for value in [0, 1, 4, 127, 128, 252, 255] {
+                    let mut cpu = start(pc, 0x43);
+                    cpu.x = value;
+                    cpu.y = value;
+                    let code = [op, 0xd0, 0xfd];
+                    compare(cpu.clone(), &code, &[0; 2048], 2);
+                    let mut bus = LoopBus {
+                        pc,
+                        code: &code,
+                        ram: &[0; 2048],
+                        last: 0,
+                    };
+                    let mut slow = cpu.clone();
+                    let mut open = 0;
+                    cpu.skip_idle(&code, bus.ram, &mut open, u64::MAX, None);
+                    loop {
+                        assert!(slow.ts < 100 + 256 * 6, "counter must terminate");
+                        let before = slow.clone();
+                        let last = bus.last;
+                        slow.step(&mut bus);
+                        slow.step(&mut bus);
+                        if slow.pc != pc {
+                            assert_eq!(format!("{cpu:?}"), format!("{before:?}"));
+                            assert_eq!(open, last);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 

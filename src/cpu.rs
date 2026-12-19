@@ -11,6 +11,14 @@
 pub trait Bus {
     /// Read a byte at `addr`; `ts` is the current CPU cycle timestamp.
     fn read(&mut self, addr: u16, ts: u64) -> u8;
+    /// Start an instruction; a bus may also look ahead in immutable memory.
+    fn opcode(&mut self, pc: u16, ts: u64) -> u8 {
+        self.read(pc, ts)
+    }
+    /// Fetch one operand byte at its normal bus timestamp.
+    fn operand_byte(&mut self, pc: u16, ts: u64) -> u8 {
+        self.read(pc, ts)
+    }
     /// Fetch consecutive operand bytes, with wrap at the end of the address space.
     fn operand_word(&mut self, pc: u16, ts: u64) -> u16 {
         u16::from_le_bytes([self.read(pc, ts), self.read(pc.wrapping_add(1), ts)])
@@ -180,7 +188,7 @@ impl Cpu {
         {
             return (self.ts - start) as u32;
         }
-        let op = bus.read(self.pc, self.ts);
+        let op = bus.opcode(self.pc, self.ts);
         let base = CYC[op as usize] as u64;
         self.ts += base;
         let temp = self.ts.saturating_sub(self.hook_ts);
@@ -225,7 +233,7 @@ impl Cpu {
 
     #[inline(always)]
     fn fetch(&mut self, bus: &mut impl Bus) -> u8 {
-        let v = bus.read(self.pc, self.ts);
+        let v = bus.operand_byte(self.pc, self.ts);
         self.pc = self.pc.wrapping_add(1);
         v
     }

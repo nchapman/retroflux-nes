@@ -56,12 +56,23 @@ Don't average percentiles. A lead of only a few percent can shift between runs.
   retain the individual bus accesses.
 - `src/cpu/idle.rs` folds only whole iterations of
   read-only loops in a single immutable PRG window, stopping before the
-  next sound hook or possible wake-up. Status reads require an additional
-  check that the latches and raster cannot change. Tests compare registers,
-  bus values and timestamps with single stepping.
+  next sound hook or possible wake-up. Register delay loops stop before
+  the terminating zero result so the CPU still executes the final branch.
+  Status reads require an additional check that the latches and raster
+  cannot change. Tests compare registers, bus values and timestamps with
+  single stepping.
 - `src/board.rs` resolves PRG, pattern and nametable pages on bank changes.
   MMC5 RAM and unmapped slots never supply instruction windows. Restoring
   a snapshot rebuilds the tables rather than reading cached offsets from it.
+  The CPU can look ahead two operand bytes in the same immutable bank, but
+  only bytes actually fetched drive the bus. RAM and bank edges use normal
+  reads, including the split operand reads around JSR's stack writes.
+- Sprite evaluation indexes the first eight rows of each sprite by scanline.
+  For tall sprites the PPU also checks the mask from eight rows earlier.
+  OAM writes, DMA and snapshot restore discard the index.
+- A silent noise channel still advances its timer. The APU computes up to
+  eight feedback bits together because neither noise tap can observe a
+  newly inserted bit within that span.
 - `src/ppu/rows.rs` reuses uninterrupted background rows only when both
   nametable rows, attributes, palette, scroll address and pattern mapping
   still match. On a miss, both captured pages form a 64-tile ring; the

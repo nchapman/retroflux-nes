@@ -28,7 +28,7 @@ jobs:
           cache: false
 
       - run: mise run check
-      - name: Report native coverage
+      - name: Require 90% native line coverage
         run: |
           mise exec -- rustup component add llvm-tools-preview
           mise exec -- cargo install --locked --version 0.9.1 cargo-llvm-cov

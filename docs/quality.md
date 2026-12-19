@@ -15,8 +15,8 @@ functions in context. Explain surprising timing constants with a regression
 test. For a fast path, compare against simple execution both inside its safe
 window and at the first event that must stop it.
 
-- `mise run coverage` reports native library and integration tests with
-  default features. CI installs `cargo-llvm-cov` 0.9.1 and
+- `mise run coverage` requires at least 90% total native line coverage from
+  library and integration tests with default features. CI installs `cargo-llvm-cov` 0.9.1 and
   `mise exec -- rustup component add llvm-tools-preview`. Inline tests
   contribute to the total. Look for missed branches in image validation,
   restore and device scheduling, not a target percentage.

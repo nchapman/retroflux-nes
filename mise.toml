@@ -16,8 +16,8 @@ description = "Check locked dependencies, advisory data, sources and licenses"
 run = "cargo deny --locked --workspace --all-features check"
 
 [tasks.coverage]
-description = "Report native library and integration coverage (requires cargo-llvm-cov)"
-run = "cargo llvm-cov --locked -p retroflux-nes --lib --tests"
+description = "Require 90% native line coverage without ROMs (requires cargo-llvm-cov)"
+run = "cargo llvm-cov --locked --fail-under-lines 90 -p retroflux-nes --lib --tests"
 
 [tasks."bench:compare"]
 description = "Compare synthetic native frames against a trusted local Git revision"

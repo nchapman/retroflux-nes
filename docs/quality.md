@@ -5,7 +5,14 @@ The SDK adapter in `src/lib.rs` maps `src/options.rs` onto the machine in
 `src/board.rs` owns the cartridge and mapper dispatch, not the CPU scheduler.
 `src/rom.rs` parses images; `src/snapshot.rs` handles state encoding.
 Keep host battery bytes separate from volatile mapper RAM. The NROM benchmark
-enables background and sprites while incrementing zero-page RAM.
+increments zero-page RAM with rendering both enabled and disabled.
+
+The `retroflux-state` cursors encode v1 directly into the SDK buffer. Keep
+field order, 64-bit little-endian indices and MMC5 open-slot padding stable.
+`machine::tests::v1_snapshot_wire_bytes` checks full images against the old
+encoder. `tests/persistence.rs` checks native/export checkpoint bytes and
+live host saves independently, alongside the configured and default probes.
+`mise run check` also runs the diagnostic and benchmark example tests.
 
 ## Public checks
 
@@ -71,21 +78,55 @@ rows mean unobserved, not unused. These candidate-only observations prove
 neither device effects nor reference parity. They do not affect the Rust
 line coverage gate. The `registers` feature is off in ordinary builds.
 
+## Find the last writer of one CPU RAM byte
+
+Use a trusted, verified **single** route with default candidate options.
+Replace `CASE_ID` with a public case in the selected suite. Pipe Lab's
+private export directly to the runner; don't publish workloads or reports.
+
+```sh
+set -o pipefail
+sh tools/lab.sh suite workload --suite ntsc --case CASE_ID --json |
+  cargo run --release --locked --features watch --example watch -- 0x12 120
+```
+
+Arguments are a physical `cpu-ram` offset (decimal or `0x`, `0..2047`) and
+an inclusive, one-based frame. The runner verifies the entire recording,
+then plays from power-on. `value` is the final byte, read without touching the
+bus. `watch.last_store` includes no-op stores; `watch.last_change` requires
+different before/after bytes. Each includes the logical CPU address, step,
+one-based store index and executing instruction PC (null for interrupt
+entry). Addresses `$0000–$1fff` share 2 KiB of storage. Only actual CPU
+stores there count, including both writes of a read-modify-write; cartridge
+RAM, device registers, power-on initialization and DMA reads are excluded.
+A missing observation says nothing outside this scope. The `watch` feature
+is off by default and observed steps bypass loop folding and bulk DMA.
+
 ## Comparing throughput
 
 From the root of a trusted Git checkout with a committed lockfile:
 
 ```sh
+cargo run --release --locked --example bench
 mise run bench:compare -- HEAD --pairs 4
+# Optional private run, filtered to a verified subset:
+sh tools/lab.sh suite workload --suite ntsc --case CASE_ID --json |
+  cargo run --release --locked --example bench -- --workload
+sh tools/lab.sh suite workload --suite ntsc --case CASE_ID --json |
+  mise run bench:compare -- --base HEAD --workload - --pairs 4 --timeout 600 --json
 ```
 
-This executes both revisions. Use Python 3, Git and tar on an idle machine.
-The [driver](../tools/bench_compare.py) builds the same current
-[probe](../examples/bench.rs) against the selected commit and worktree
-in separate release directories. It alternates order and reports the median
-paired change (negative is faster). Each process warms up for 30 steps and
-times 600 more, including SDK recording but excluding checksum work.
-It refuses a comparison if step counts or per-run checksums of the displayed
-frames, AV modes and audio differ. The checksum is local to the toolchain,
-not a frozen digest or a check of internal state. Use `bench:suite` on
+The [driver](../tools/bench_compare.py) executes both revisions. Use Python
+3, Git and tar on an idle machine. The same [example](../examples/bench.rs)
+is built in separate release directories. The base must already pin a
+compatible SDK benchmark API. The driver alternates order and reports
+median paired change (negative is faster), frame percentiles and slowest
+windows. Synthetic NROM cases warm up for 30 steps and time 600 more;
+recordings time every step from power-on. Replay accepts filtered NTSC
+workloads with the register runner's limits, ZIP selection and defaults.
+
+Each SDK trial counts video/audio submissions during timing, then replays
+on a fresh machine to hash video, audio, AV modes, final state and battery.
+The driver requires matching case names, frame counts and full digests.
+This checks repeatability, not reference parity. Use `bench:suite` on
 authorized, verified routes for gameplay timing.

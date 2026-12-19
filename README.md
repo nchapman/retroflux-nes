@@ -5,7 +5,7 @@
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
 `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/75cb0559868b9c61e3758f88b5e39c1186c3d47f/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/d9effdcbe65e6a38987587f0d5508f070fe7415a/CORE_SDK.md),
 and `libretro/` exports the same implementation; `tests/parity.rs` runs both
 side by side. No ROM or reference is required for `mise run check`.
 

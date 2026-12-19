@@ -150,7 +150,7 @@ snapshot_record!(Ppu {
     pixels,
     emph_lines,
     raster,
-});
+} skip { sprite_rows, colors, unlimited, extra_sprites, frame, rgb_valid, unchanged });
 
 /// Progressive scanline renderer: the current line is drawn in tile-sized chunks.
 #[derive(Clone, Debug)]

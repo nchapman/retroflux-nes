@@ -21,44 +21,8 @@ use std::fmt;
 use crate::board::Mmc5Slot;
 use crate::rom::Mirroring;
 
-/// Appends bytes to a snapshot.
-pub(crate) struct Writer<'a> {
-    out: &'a mut Vec<u8>,
-}
-
-impl<'a> Writer<'a> {
-    pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
-        Self { out }
-    }
-
-    pub(crate) fn u8(&mut self, v: u8) {
-        self.out.push(v);
-    }
-
-    pub(crate) fn u16(&mut self, v: u16) {
-        self.out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn u32(&mut self, v: u32) {
-        self.out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn u64(&mut self, v: u64) {
-        self.out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn i32(&mut self, v: i32) {
-        self.out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn i64(&mut self, v: i64) {
-        self.out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn bytes(&mut self, v: &[u8]) {
-        self.out.extend_from_slice(v);
-    }
-}
+use retroflux_state::{Kind, State};
+pub(crate) use retroflux_state::{Reader, Writer};
 
 /// Why a snapshot could not be restored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,200 +53,110 @@ impl fmt::Display for SnapshotError {
 /// The result of restoring a record.
 pub(crate) type Result<T> = std::result::Result<T, SnapshotError>;
 
-/// Reads bytes back from a snapshot.
-pub(crate) struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).ok_or(SnapshotError::Length)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(SnapshotError::Length)?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    pub(crate) fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?
-                .try_into()
-                .map_err(|_| SnapshotError::Length)?,
-        ))
-    }
-
-    pub(crate) fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?
-                .try_into()
-                .map_err(|_| SnapshotError::Length)?,
-        ))
-    }
-
-    pub(crate) fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?
-                .try_into()
-                .map_err(|_| SnapshotError::Length)?,
-        ))
-    }
-
-    pub(crate) fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(
-            self.take(4)?
-                .try_into()
-                .map_err(|_| SnapshotError::Length)?,
-        ))
-    }
-
-    pub(crate) fn i64(&mut self) -> Result<i64> {
-        Ok(i64::from_le_bytes(
-            self.take(8)?
-                .try_into()
-                .map_err(|_| SnapshotError::Length)?,
-        ))
-    }
-
-    /// A flag the writer stored as 0 or 1.
-    pub(crate) fn flag(&mut self) -> Result<bool> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(SnapshotError::Value("flag")),
-        }
-    }
-
-    /// One of `n` tags starting at zero.
-    pub(crate) fn tag(&mut self, n: u8, field: &'static str) -> Result<u8> {
-        let v = self.u8()?;
-        if v < n {
-            Ok(v)
-        } else {
-            Err(SnapshotError::Value(field))
-        }
-    }
-
-    /// Copy `bytes.len()` bytes into `bytes`.
-    pub(crate) fn bytes_into(&mut self, bytes: &mut [u8]) -> Result<()> {
-        bytes.copy_from_slice(self.take(bytes.len())?);
-        Ok(())
-    }
-
-    /// Fail unless every byte has been read.
-    pub(crate) fn finish(self) -> Result<()> {
-        if self.pos == self.bytes.len() {
-            Ok(())
-        } else {
-            Err(SnapshotError::Length)
+impl From<retroflux_state::Error> for SnapshotError {
+    fn from(error: retroflux_state::Error) -> Self {
+        match error.kind {
+            Kind::Invalid { field: "bool", .. } => Self::Value("flag"),
+            Kind::Invalid { field, .. } => Self::Value(field),
+            _ => Self::Length,
         }
     }
 }
 
-/// One value in a snapshot record. `get` fills existing storage and can
-/// partially modify it on failure; only decode into a disposable copy.
+/// Widths depend only on loaded storage and the v1 optional slots. Decode
+/// into a disposable candidate: a failure can leave earlier fields changed.
 pub(crate) trait Pack {
-    /// Append the value.
-    fn put(&self, w: &mut Writer);
-    /// Read the value back into `self`.
+    fn size(&self) -> usize;
+    fn put(&self, w: &mut Writer) -> Result<()>;
     fn get(&mut self, r: &mut Reader) -> Result<()>;
+
+    #[cfg(test)]
+    fn record(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.size()];
+        let mut writer = Writer::new(&mut bytes);
+        self.put(&mut writer).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
 }
 
-/// Implement [`Pack`] for a device over the listed fields, in order.
-/// Only the device's own module can list private fields.
 macro_rules! snapshot_record {
-    ($ty:ty { $($field:ident),* $(,)? }) => {
-        impl $crate::snapshot::Pack for $ty {
-            fn put(&self, w: &mut $crate::snapshot::Writer) {
-                $( $crate::snapshot::Pack::put(&self.$field, w); )*
-            }
-            fn get(&mut self, r: &mut $crate::snapshot::Reader) -> $crate::snapshot::Result<()> {
-                $( $crate::snapshot::Pack::get(&mut self.$field, r)?; )*
-                Ok(())
-            }
-        }
+    ($($layout:tt)*) => {
+        retroflux_state::state_record!($crate::snapshot::Pack, $crate::snapshot::SnapshotError,
+            fn size, put, get; $($layout)*);
     };
 }
 pub(crate) use snapshot_record;
 
 macro_rules! pack_primitive {
-    ($($t:ty => $put:ident, $get:ident;)*) => {
+    ($($t:ty),*) => {
         $( impl Pack for $t {
-            fn put(&self, w: &mut Writer) {
-                w.$put(*self);
+            fn size(&self) -> usize { Self::SIZE }
+            fn put(&self, w: &mut Writer) -> Result<()> {
+                Ok(w.write(self)?)
             }
             fn get(&mut self, r: &mut Reader) -> Result<()> {
-                *self = r.$get()?;
+                *self = r.read()?;
                 Ok(())
             }
         } )*
     };
 }
-
-pack_primitive!(u8 => u8, u8; u16 => u16, u16; u32 => u32, u32; u64 => u64, u64;
-    i32 => i32, i32; i64 => i64, i64;);
+pack_primitive!(u8, u16, u32, u64, i32, i64, bool);
 
 impl Pack for usize {
-    fn put(&self, w: &mut Writer) {
-        w.u64(*self as u64);
+    fn size(&self) -> usize {
+        u64::SIZE
     }
-
+    fn put(&self, w: &mut Writer) -> Result<()> {
+        Ok(w.write(&(*self as u64))?)
+    }
     fn get(&mut self, r: &mut Reader) -> Result<()> {
-        *self = usize::try_from(r.u64()?).map_err(|_| SnapshotError::Value("size"))?;
-        Ok(())
-    }
-}
-
-impl Pack for bool {
-    fn put(&self, w: &mut Writer) {
-        w.u8(u8::from(*self));
-    }
-
-    fn get(&mut self, r: &mut Reader) -> Result<()> {
-        *self = r.flag()?;
+        *self = usize::try_from(r.read::<u64>()?).map_err(|_| SnapshotError::Value("size"))?;
         Ok(())
     }
 }
 
 impl Pack for Vec<u8> {
-    fn put(&self, w: &mut Writer) {
-        w.bytes(self);
+    fn size(&self) -> usize {
+        self.len()
     }
-
+    fn put(&self, w: &mut Writer) -> Result<()> {
+        Ok(w.bytes(self)?)
+    }
     fn get(&mut self, r: &mut Reader) -> Result<()> {
-        r.bytes_into(self)
+        Ok(r.bytes_into(self)?)
     }
 }
 
 impl Pack for Vec<i64> {
-    fn put(&self, w: &mut Writer) {
-        for v in self {
-            w.i64(*v);
-        }
+    fn size(&self) -> usize {
+        self.len() * i64::SIZE
     }
-
+    fn put(&self, w: &mut Writer) -> Result<()> {
+        for v in self {
+            w.write(v)?;
+        }
+        Ok(())
+    }
     fn get(&mut self, r: &mut Reader) -> Result<()> {
         for v in self {
-            *v = r.i64()?;
+            *v = r.read()?;
         }
         Ok(())
     }
 }
 
 impl<T: Pack, const N: usize> Pack for [T; N] {
-    fn put(&self, w: &mut Writer) {
-        for item in self {
-            item.put(w);
-        }
+    fn size(&self) -> usize {
+        self.iter().map(Pack::size).sum()
     }
-
+    fn put(&self, w: &mut Writer) -> Result<()> {
+        for item in self {
+            item.put(w)?;
+        }
+        Ok(())
+    }
     fn get(&mut self, r: &mut Reader) -> Result<()> {
         for item in self {
             item.get(r)?;
@@ -292,13 +166,15 @@ impl<T: Pack, const N: usize> Pack for [T; N] {
 }
 
 impl<A: Pack, B: Pack, C: Pack, D: Pack> Pack for (A, B, C, D) {
-    fn put(&self, w: &mut Writer) {
-        self.0.put(w);
-        self.1.put(w);
-        self.2.put(w);
-        self.3.put(w);
+    fn size(&self) -> usize {
+        self.0.size() + self.1.size() + self.2.size() + self.3.size()
     }
-
+    fn put(&self, w: &mut Writer) -> Result<()> {
+        self.0.put(w)?;
+        self.1.put(w)?;
+        self.2.put(w)?;
+        self.3.put(w)
+    }
     fn get(&mut self, r: &mut Reader) -> Result<()> {
         self.0.get(r)?;
         self.1.get(r)?;
@@ -309,66 +185,50 @@ impl<A: Pack, B: Pack, C: Pack, D: Pack> Pack for (A, B, C, D) {
 }
 
 impl Pack for Option<u8> {
-    fn put(&self, w: &mut Writer) {
-        w.u8(u8::from(self.is_some()));
+    fn size(&self) -> usize {
+        1 + usize::from(self.is_some())
+    }
+    fn put(&self, w: &mut Writer) -> Result<()> {
+        w.write(&self.is_some())?;
         if let Some(v) = self {
-            w.u8(*v);
+            w.write(v)?;
         }
+        Ok(())
     }
-
     fn get(&mut self, r: &mut Reader) -> Result<()> {
-        *self = if r.flag()? { Some(r.u8()?) } else { None };
+        *self = if r.read()? { Some(r.read()?) } else { None };
         Ok(())
     }
 }
 
-impl Pack for Mirroring {
-    fn put(&self, w: &mut Writer) {
-        w.u8(match self {
-            Self::Horizontal => 0,
-            Self::Vertical => 1,
-            Self::FourScreen => 2,
-            Self::SingleScreen0 => 3,
-            Self::SingleScreen1 => 4,
-        });
-    }
-
-    fn get(&mut self, r: &mut Reader) -> Result<()> {
-        *self = match r.tag(5, "mirroring")? {
-            0 => Self::Horizontal,
-            1 => Self::Vertical,
-            2 => Self::FourScreen,
-            3 => Self::SingleScreen0,
-            _ => Self::SingleScreen1,
-        };
-        Ok(())
-    }
-}
+retroflux_state::state_tags!(Pack, SnapshotError, fn size, put, get;
+    Mirroring { Horizontal = 0, Vertical = 1, FourScreen = 2, SingleScreen0 = 3, SingleScreen1 = 4 }
+    invalid SnapshotError::Value("mirroring"));
 
 impl Pack for Mmc5Slot {
-    fn put(&self, w: &mut Writer) {
+    fn size(&self) -> usize {
+        if matches!(self, Self::Open) { 1 } else { 9 }
+    }
+    fn put(&self, w: &mut Writer) -> Result<()> {
         match self {
-            Self::Open => w.u8(0),
-            Self::Rom(bank) => {
-                w.u8(1);
-                w.u64(*bank as u64);
-            }
-            Self::Wram(bank) => {
-                w.u8(2);
-                w.u64(*bank as u64);
+            Self::Open => w.write(&0u8)?,
+            Self::Rom(bank) | Self::Wram(bank) => {
+                w.write(&if matches!(self, Self::Rom(_)) { 1u8 } else { 2 })?;
+                bank.put(w)?;
             }
         }
+        Ok(())
     }
-
     fn get(&mut self, r: &mut Reader) -> Result<()> {
-        let tag = r.tag(3, "slot")?;
+        let tag = r.read::<u8>()?;
         let mut bank = || -> Result<usize> {
-            usize::try_from(r.u64()?).map_err(|_| SnapshotError::Value("bank"))
+            usize::try_from(r.read::<u64>()?).map_err(|_| SnapshotError::Value("bank"))
         };
         *self = match tag {
             0 => Self::Open,
             1 => Self::Rom(bank()?),
-            _ => Self::Wram(bank()?),
+            2 => Self::Wram(bank()?),
+            _ => return Err(SnapshotError::Value("slot")),
         };
         Ok(())
     }
@@ -380,12 +240,14 @@ mod tests {
 
     #[test]
     fn reader_reports_length_and_value_problems() {
-        let mut out = vec![1, 2, 3, 4, 5];
+        let mut out = vec![0; 14];
         {
             let mut w = Writer::new(&mut out);
-            w.u16(0xbeef);
-            w.i32(-2);
-            w.bytes(&[9, 9, 0x2a]);
+            w.bytes(&[1, 2, 3, 4, 5]).unwrap();
+            w.write(&0xbeefu16).unwrap();
+            w.write(&-2i32).unwrap();
+            w.bytes(&[9, 9, 0x2a]).unwrap();
+            w.finish().unwrap();
         }
         let mut r = Reader::new(&out);
         let mut five = [0u8; 5];
@@ -404,16 +266,23 @@ mod tests {
         assert_eq!(bytes.get(&mut short), Err(SnapshotError::Length));
 
         let mut r = Reader::new(&[2, 7, 0xff]);
-        assert_eq!(r.flag(), Err(SnapshotError::Value("flag")));
-        assert_eq!(r.tag(8, "tag"), Ok(7));
-        assert_eq!(r.tag(8, "tag"), Err(SnapshotError::Value("tag")));
+        assert_eq!(false.get(&mut r), Err(SnapshotError::Value("flag")));
+        assert_eq!(r.read::<u8>(), Ok(7));
+        assert_eq!(
+            Mmc5Slot::Open.get(&mut r),
+            Err(SnapshotError::Value("slot"))
+        );
     }
 
     #[test]
     fn slots_round_trip() {
         let slots = [Mmc5Slot::Open, Mmc5Slot::Rom(3), Mmc5Slot::Wram(1)];
-        let mut out = Vec::new();
-        slots.put(&mut Writer::new(&mut out));
+        let out = slots.record();
+        assert_eq!(
+            out,
+            [0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(0x1234usize.record(), [0x34, 0x12, 0, 0, 0, 0, 0, 0]);
         let mut back = [Mmc5Slot::Wram(0), Mmc5Slot::Open, Mmc5Slot::Open];
         back.get(&mut Reader::new(&out)).unwrap();
         assert_eq!(back, slots);
@@ -425,8 +294,7 @@ mod tests {
             Mirroring::SingleScreen0,
             Mirroring::SingleScreen1,
         ];
-        let mut out = Vec::new();
-        mirrors.put(&mut Writer::new(&mut out));
+        let out = mirrors.record();
         let mut back = [Mirroring::Vertical; 5];
         back.get(&mut Reader::new(&out)).unwrap();
         assert_eq!(back, mirrors);

@@ -12,6 +12,8 @@ use crate::cpu::{Bus, Cpu};
 use crate::ppu::Ppu;
 use crate::rom::{self, Mirroring, Rom};
 use retroflux_sdk::{Button, Joypad, StereoSample};
+#[cfg(feature = "watch")]
+use retroflux_trace::watch::Watch;
 
 pub use crate::ppu::{HEIGHT, WIDTH};
 use crate::snapshot::{Pack, Reader, SnapshotError, Writer, snapshot_record};
@@ -143,7 +145,7 @@ snapshot_record!(Machine {
     oam_dma,
     apu_dma,
     frame_done,
-});
+} skip { identity, samples });
 
 impl Machine {
     /// Build a machine from a parsed ROM.
@@ -185,21 +187,32 @@ impl Machine {
         self.cart.save_ram_mut()
     }
 
-    /// Encode every byte of guest state except the ROM images and the frame
-    /// output, behind a header naming this format, the mode and the content.
-    pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(SNAPSHOT_HEADER + 300_000);
-        out.extend_from_slice(&SNAPSHOT_MAGIC);
-        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-        out.push(SNAPSHOT_MODE_NTSC);
-        out.extend_from_slice(&self.identity.to_le_bytes());
-        Pack::put(self, &mut Writer::new(&mut out));
-        // Keep the v1 field order and SDK size even when MMC5 unmaps RAM.
-        out.resize(out.len() + self.cart.snapshot_padding(), 0);
-        out
+    pub fn snapshot_size(&self) -> usize {
+        SNAPSHOT_HEADER + self.size() + self.cart.snapshot_padding()
     }
 
-    /// Read a [`Machine::snapshot`] record for the loaded cartridge. Nothing
+    pub fn encode(&self, bytes: &mut [u8]) -> Result<(), SnapshotError> {
+        let mut w = Writer::new(bytes);
+        w.bytes(&SNAPSHOT_MAGIC)?;
+        w.version(SNAPSHOT_VERSION)?;
+        w.write(&SNAPSHOT_MODE_NTSC)?;
+        w.write(&self.identity)?;
+        self.put(&mut w)?;
+        // Keep the v1 field order and SDK size even when MMC5 unmaps RAM.
+        for _ in 0..self.cart.snapshot_padding() {
+            w.write(&0u8)?;
+        }
+        Ok(w.finish()?)
+    }
+
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.snapshot_size()];
+        self.encode(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Read a snapshot record for the loaded cartridge. Nothing
     /// changes unless every field decodes and the device states are safe to
     /// resume at a frame boundary.
     ///
@@ -227,7 +240,7 @@ impl Machine {
         let mut decoded = self.clone();
         Pack::get(&mut decoded, &mut r)?;
         for _ in 0..decoded.cart.snapshot_padding() {
-            if r.u8()? != 0 {
+            if r.read::<u8>()? != 0 {
                 return Err(SnapshotError::Value("padding"));
             }
         }
@@ -310,9 +323,30 @@ impl Machine {
     }
 
     fn run<const FAST: bool>(&mut self) {
+        self.execute_frame::<FAST>(
+            #[cfg(feature = "watch")]
+            None,
+        );
+    }
+
+    #[cfg(feature = "watch")]
+    pub fn run_observed(&mut self, watch: &mut Watch) {
+        // No folded instruction loops or bulk DMA during diagnostic steps.
+        self.execute_frame::<false>(Some(watch));
+    }
+
+    fn execute_frame<const FAST: bool>(
+        &mut self,
+        #[cfg(feature = "watch")] watch: Option<&mut Watch>,
+    ) {
         let frame_dots = FRAME_DOTS - u64::from(self.ppu.kook);
         let mut cpu = std::mem::take(&mut self.cpu);
-        self.frame_done = self.bus().execute::<FAST>(&mut cpu);
+        let mut bus = self.bus();
+        #[cfg(feature = "watch")]
+        {
+            bus.watch = watch;
+        }
+        self.frame_done = bus.execute::<FAST>(&mut cpu);
         self.cpu = cpu;
         // The reference rebases the CPU timestamp to zero right after each frame's
         // flush, so the audio sees the cycles run since the previous frame's end.
@@ -346,6 +380,10 @@ impl Machine {
             ppu_event: u32::MAX,
             completed_ts: 0,
             operands: None,
+            #[cfg(feature = "watch")]
+            watch: None,
+            #[cfg(feature = "watch")]
+            instruction_pc: None,
         }
     }
 }
@@ -403,6 +441,10 @@ struct BusView<'a> {
     // At most one operand fetch can use the bytes following an opcode.
     // JSR reads its high byte separately after pushing the return address.
     operands: Option<[u8; 2]>,
+    #[cfg(feature = "watch")]
+    watch: Option<&'a mut Watch>,
+    #[cfg(feature = "watch")]
+    instruction_pc: Option<u16>,
 }
 
 impl BusView<'_> {
@@ -566,6 +608,11 @@ impl BusView<'_> {
 }
 
 impl Bus for BusView<'_> {
+    #[cfg(feature = "watch")]
+    fn instruction_pc(&mut self, pc: Option<u16>) {
+        self.instruction_pc = pc;
+    }
+
     #[inline(always)]
     fn read(&mut self, addr: u16, ts: u64) -> u8 {
         let value = self.read_bus(addr, ts);
@@ -613,7 +660,24 @@ impl Bus for BusView<'_> {
     #[inline(always)]
     fn write(&mut self, addr: u16, value: u8, ts: u64) {
         if addr < 0x2000 {
-            self.ram[(addr & 0x7ff) as usize] = value;
+            let offset = usize::from(addr & 0x7ff);
+            #[cfg(feature = "watch")]
+            let before = self.ram[offset];
+            self.ram[offset] = value;
+            #[cfg(feature = "watch")]
+            if let Some(watch) = &mut self.watch {
+                let location = retroflux_sdk::Location {
+                    region: crate::watch::RAM.name,
+                    offset: offset as u64,
+                };
+                watch.store(
+                    location,
+                    addr.into(),
+                    self.instruction_pc.map(u64::from),
+                    before,
+                    self.ram[offset],
+                );
+            }
         } else {
             self.write_device(addr, value, ts);
         }
@@ -1528,15 +1592,36 @@ mod tests {
     }
 
     #[test]
+    fn v1_snapshot_wire_bytes() {
+        // Captured with the original v1 append-only encoder.
+        for (image, len, digest) in [
+            (
+                cnrom_rom(),
+                109083,
+                "e6e2539434f723773877328d85b306adb536b118c536fe61bc0cf278fc8bf239",
+            ),
+            (
+                mmc5_irq_rom(0x80),
+                166427,
+                "a3dc759f1255bef8c55189930b16741fcaa905e252642f7af18e6af833212e22",
+            ),
+        ] {
+            let mut m = Machine::new(&image).unwrap();
+            for _ in 0..4 {
+                m.run_frame();
+            }
+            let bytes = m.snapshot();
+            assert_eq!(bytes.len(), len);
+            assert_eq!(blake3::hash(&bytes).to_string(), digest);
+        }
+    }
+
+    #[test]
     fn malformed_device_counters_do_not_reach_the_mixer_or_renderer() {
         let mut target = Machine::new(&cnrom_rom()).unwrap();
-        let mut prefix = Vec::new();
-        target.cpu.put(&mut Writer::new(&mut prefix));
-        let apu = SNAPSHOT_HEADER + prefix.len();
-        target.apu.put(&mut Writer::new(&mut prefix));
-        let ppu = SNAPSHOT_HEADER + prefix.len();
-        target.ppu.put(&mut Writer::new(&mut prefix));
-        let end = SNAPSHOT_HEADER + prefix.len();
+        let apu = SNAPSHOT_HEADER + target.cpu.size();
+        let ppu = apu + target.apu.size();
+        let end = ppu + target.ppu.size();
         let clean = target.snapshot();
         // v1: wave[4096], pulse cursor, timers, duty and duty mode. The
         // PPU record ends with numsprites, two flags, X and hit mask.

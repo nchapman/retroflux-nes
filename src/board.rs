@@ -157,24 +157,34 @@ pub struct Cartridge {
 /// MMC5 slots are byte offsets into the PRG and work RAM images; a record
 /// that names a window outside them is refused before any slot is used.
 impl crate::snapshot::Pack for Cartridge {
-    fn put(&self, w: &mut crate::snapshot::Writer) {
-        crate::snapshot::Pack::put(&self.prg_ram, w);
-        crate::snapshot::Pack::put(&self.chr_ram, w);
-        crate::snapshot::Pack::put(&self.latch, w);
-        crate::snapshot::Pack::put(&self.mmc1, w);
-        crate::snapshot::Pack::put(&self.mmc3, w);
-        crate::snapshot::Pack::put(&self.mmc5, w);
-        crate::snapshot::Pack::put(&self.ex_ram, w);
+    fn size(&self) -> usize {
+        self.prg_ram.size()
+            + self.chr_ram.size()
+            + self.latch.size()
+            + self.mmc1.size()
+            + self.mmc3.size()
+            + self.mmc5.size()
+            + self.ex_ram.size()
+    }
+
+    fn put(&self, w: &mut crate::snapshot::Writer) -> crate::snapshot::Result<()> {
+        self.prg_ram.put(w)?;
+        self.chr_ram.put(w)?;
+        self.latch.put(w)?;
+        self.mmc1.put(w)?;
+        self.mmc3.put(w)?;
+        self.mmc5.put(w)?;
+        self.ex_ram.put(w)
     }
 
     fn get(&mut self, r: &mut crate::snapshot::Reader) -> crate::snapshot::Result<()> {
-        crate::snapshot::Pack::get(&mut self.prg_ram, r)?;
-        crate::snapshot::Pack::get(&mut self.chr_ram, r)?;
-        crate::snapshot::Pack::get(&mut self.latch, r)?;
-        crate::snapshot::Pack::get(&mut self.mmc1, r)?;
-        crate::snapshot::Pack::get(&mut self.mmc3, r)?;
-        crate::snapshot::Pack::get(&mut self.mmc5, r)?;
-        crate::snapshot::Pack::get(&mut self.ex_ram, r)?;
+        self.prg_ram.get(r)?;
+        self.chr_ram.get(r)?;
+        self.latch.get(r)?;
+        self.mmc1.get(r)?;
+        self.mmc3.get(r)?;
+        self.mmc5.get(r)?;
+        self.ex_ram.get(r)?;
         if self.latch > u8::MAX as usize {
             return Err(SnapshotError::Value("bank latch"));
         }
@@ -1180,21 +1190,15 @@ mod tests {
 
     #[test]
     fn cartridge_record_refuses_mmc5_slots_outside_their_images() {
-        use crate::snapshot::{Pack, Reader, SnapshotError, Writer};
-        fn record(cart: &Cartridge) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            Pack::put(cart, &mut Writer::new(&mut bytes));
-            bytes
-        }
+        use crate::snapshot::{Pack, Reader, SnapshotError};
         let mut cart = board(5, 2, 1, None);
         let mut back = board(5, 2, 1, None);
-        Pack::get(&mut back, &mut Reader::new(&record(&cart))).unwrap();
+        Pack::get(&mut back, &mut Reader::new(&cart.record())).unwrap();
 
         // `$6000-$7FFF` is work RAM page 0: tag 2 and eight offset bytes, right
         // before the layout and the 1 KiB of external RAM.
-        let bytes = record(&cart);
-        let mut layout = Vec::new();
-        Pack::put(&cart.mmc5.layout, &mut Writer::new(&mut layout));
+        let bytes = cart.record();
+        let layout = cart.mmc5.layout.record();
         let slot = bytes.len() - 1024 - layout.len() - 9;
         assert_eq!(&bytes[slot..slot + 3], &[2, 0, 0]);
         let mut corrupt = bytes;
@@ -1207,22 +1211,21 @@ mod tests {
         // A layout window past the PRG image is refused; the last one is not.
         cart.mmc5.layout[0] = Mmc5Slot::Rom(cart.prg.len());
         assert_eq!(
-            Pack::get(&mut back, &mut Reader::new(&record(&cart))),
+            Pack::get(&mut back, &mut Reader::new(&cart.record())),
             Err(SnapshotError::Value("slot"))
         );
         cart.mmc5.layout[0] = Mmc5Slot::Rom(cart.prg.len() - 0x2000);
-        Pack::get(&mut back, &mut Reader::new(&record(&cart))).unwrap();
+        Pack::get(&mut back, &mut Reader::new(&cart.record())).unwrap();
         assert_eq!(back.mmc5.layout[0], Mmc5Slot::Rom(cart.prg.len() - 0x2000));
     }
 
     #[test]
     fn restored_mmc5_windows_use_the_backing_image_size() {
-        use crate::snapshot::{Pack, Reader, SnapshotError, Writer};
+        use crate::snapshot::{Pack, Reader, SnapshotError};
         let mut cart = board(5, 8, 1, None);
         let mut back = cart.clone();
         let mut restore = |cart: &Cartridge| {
-            let mut bytes = Vec::new();
-            cart.put(&mut Writer::new(&mut bytes));
+            let bytes = cart.record();
             back.get(&mut Reader::new(&bytes))
         };
         for slot in 0..4 {
@@ -1239,8 +1242,7 @@ mod tests {
         small.cpu_write(0x5100, 3, 0);
         small.cpu_write(0x5114, 7, 1);
         small.prg_ram[0xffff] = 0x42;
-        let mut bytes = Vec::new();
-        small.put(&mut Writer::new(&mut bytes));
+        let bytes = small.record();
         restored.get(&mut Reader::new(&bytes)).unwrap();
         assert_eq!(restored.cpu_read(0x9fff), 0x42);
         assert!(restored.code_window(0x8000).is_empty());
@@ -1268,12 +1270,11 @@ mod tests {
 
     #[test]
     fn invalid_mapper_records_are_rejected_before_rebuilding_the_fast_pages() {
-        use crate::snapshot::{Pack, Reader, SnapshotError, Writer};
+        use crate::snapshot::{Pack, Reader, SnapshotError};
         let mut cart = board(5, 2, 1, None);
         let refuse = |cart: &Cartridge| {
             let mut back = cart.clone();
-            let mut bytes = Vec::new();
-            cart.put(&mut Writer::new(&mut bytes));
+            let bytes = cart.record();
             assert!(matches!(
                 back.get(&mut Reader::new(&bytes)),
                 Err(SnapshotError::Value(_))
@@ -1285,8 +1286,7 @@ mod tests {
         cart.mmc5.layout[3] = Mmc5Slot::Rom(1);
         refuse(&cart);
         let mut cart = mmc1(2, 4, 8);
-        let mut bytes = Vec::new();
-        cart.put(&mut Writer::new(&mut bytes));
+        let mut bytes = cart.record();
         // v1: latch (u64), four registers and serial buffer, then bit count.
         bytes[cart.prg_ram.len() + 8 + 4 + 1] = 8;
         assert_eq!(

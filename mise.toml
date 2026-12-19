@@ -31,7 +31,7 @@ description = "Require 90% native line coverage without ROMs (requires cargo-llv
 run = "cargo llvm-cov --locked --fail-under-lines 90 -p retroflux-nes --lib --tests"
 
 [tasks."bench:compare"]
-description = "Compare synthetic native frames against a trusted local Git revision"
+description = "Compare native frame timings against a trusted local Git revision"
 run = "python3 -B tools/bench_compare.py"
 
 [tasks.lint]
@@ -70,7 +70,7 @@ run = [
     { task = "build" },
     { task = "test" },
     "cargo test --locked --example conformance",
-    "cargo test --locked --features registers --lib --example registers",
+    "cargo test --locked --features registers,watch --lib --example registers --example watch --example bench",
 ]
 
 [tasks."build:export"]

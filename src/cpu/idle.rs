@@ -164,12 +164,14 @@ mod tests {
         code: &'a [u8],
         ram: &'a [u8; 2048],
         last: u8,
+        status: Option<u8>,
     }
 
     impl Bus for LoopBus<'_> {
         fn read(&mut self, addr: u16, _: u64) -> u8 {
             self.last = match addr {
                 0..=0x1fff => self.ram[usize::from(addr & 0x7ff)],
+                0x2002 => self.status.expect("stable status only"),
                 _ => self.code[usize::from(addr - self.pc)],
             };
             self.last
@@ -199,7 +201,18 @@ mod tests {
     }
 
     fn compare(cpu: Cpu, code: &[u8], ram: &[u8; 2048], instructions: usize) {
+        compare_stable(cpu, code, ram, instructions, None);
+    }
+
+    fn compare_stable(
+        cpu: Cpu,
+        code: &[u8],
+        ram: &[u8; 2048],
+        instructions: usize,
+        status: Option<u8>,
+    ) {
         let mut bus = LoopBus {
+            status,
             pc: cpu.pc,
             code,
             ram,
@@ -220,7 +233,7 @@ mod tests {
             }
             let mut actual = cpu.clone();
             let mut open = 0x57;
-            let skipped = actual.skip_idle(code, ram, &mut open, deadline, None);
+            let skipped = actual.skip_idle(code, ram, &mut open, deadline, status);
             assert_eq!(skipped, expected.ts != cpu.ts, "{code:02x?} at {deadline}");
             assert_eq!(open, bus.last);
             assert_eq!(
@@ -228,6 +241,36 @@ mod tests {
                 format!("{expected:?}"),
                 "{code:02x?}"
             );
+        }
+    }
+
+    #[test]
+    fn stable_status_polling_matches_interpreter_at_deadlines_and_page_edges() {
+        // The scheduler promises a stable $2002 until the deadline. Check the
+        // CPU fold independently, including AND masks and branch fall-through.
+        for pc in [0x8000, 0x80f9, 0x80fb] {
+            for value in [0, 0x1f, 0x20, 0x40, 0x60, 0x7f] {
+                for branch in [0x10, 0x50, 0x70, 0xd0, 0xf0] {
+                    for op in [0x2c, 0xad] {
+                        compare_stable(
+                            start(pc, 0xc3),
+                            &[op, 2, 0x20, branch, 0xfb],
+                            &[0; 2048],
+                            2,
+                            Some(value),
+                        );
+                    }
+                    for mask in [0, 1, 0x40, 0x80, 0xff] {
+                        compare_stable(
+                            start(pc, 0xc3),
+                            &[0xad, 2, 0x20, 0x29, mask, branch, 0xf9],
+                            &[0; 2048],
+                            3,
+                            Some(value),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -246,6 +289,7 @@ mod tests {
                         code: &code,
                         ram: &[0; 2048],
                         last: 0,
+                        status: None,
                     };
                     let mut slow = cpu.clone();
                     let mut open = 0;

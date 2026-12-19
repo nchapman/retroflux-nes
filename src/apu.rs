@@ -156,7 +156,7 @@ snapshot_record!(Apu {
     frame_irq,
     dmc_irq,
     mmc5,
-});
+} skip { samples });
 
 /// MMC5 expansion sound: two pulse channels without sweep, envelope decay or
 /// length counter, and a PCM DAC. Each channel is flushed to the output up to

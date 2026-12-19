@@ -13,6 +13,8 @@ mod options;
 #[cfg(feature = "registers")]
 pub mod registers;
 mod snapshot;
+#[cfg(feature = "watch")]
+mod watch;
 
 pub mod apu;
 pub mod board;
@@ -43,6 +45,36 @@ pub struct Core {
 }
 
 impl Core {
+    fn run(
+        &mut self,
+        frame: &mut FrameContext<'_>,
+        run: impl FnOnce(&mut Machine),
+    ) -> Result<Step, CoreError> {
+        if self.options_pending {
+            self.apply_options(frame);
+        }
+        let pads = [0, 1].map(|port| self.settings.pad(frame.joypad(port)));
+        // The host owns the battery: its bytes go in before the frame and come
+        // back out after it, so a save restored between frames takes effect at
+        // once and a snapshot restore never rolls them back.
+        for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram_mut()) {
+            *byte = cell.get();
+        }
+        self.machine.set_input(pads);
+        run(&mut self.machine);
+        for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram()) {
+            cell.set(*byte);
+        }
+        frame.present_xrgb8888(
+            self.machine.ppu_frame(),
+            WIDTH as u32,
+            self.display.height() as u32,
+            WIDTH,
+        )?;
+        frame.write_audio(&self.machine.samples)?;
+        Ok(Step::Continue)
+    }
+
     // Frontends may send every option in one batch. Rebuild presentation
     // tables just once, before emitting any pixels in the new mode.
     fn apply_options(&mut self, frame: &mut FrameContext<'_>) {
@@ -95,7 +127,7 @@ impl Emulator for Core {
         for &(key, value) in options {
             settings.set(key, value)?;
         }
-        let state_bytes = machine.snapshot().len();
+        let state_bytes = machine.snapshot_size();
         Ok(Self {
             machine,
             state_bytes,
@@ -120,29 +152,7 @@ impl Emulator for Core {
     }
 
     fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
-        if self.options_pending {
-            self.apply_options(frame);
-        }
-        let pads = [0, 1].map(|port| self.settings.pad(frame.joypad(port)));
-        // The host owns the battery: its bytes go in before the frame and come
-        // back out after it, so a save restored between frames takes effect at
-        // once and a snapshot restore never rolls them back.
-        for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram_mut()) {
-            *byte = cell.get();
-        }
-        self.machine.set_input(pads);
-        self.machine.run_frame();
-        for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram()) {
-            cell.set(*byte);
-        }
-        frame.present_xrgb8888(
-            self.machine.ppu_frame(),
-            WIDTH as u32,
-            self.display.height() as u32,
-            WIDTH,
-        )?;
-        frame.write_audio(&self.machine.samples)?;
-        Ok(Step::Continue)
+        self.run(frame, Machine::run_frame)
     }
 
     fn system_ram(&self) -> &[u8] {
@@ -171,11 +181,7 @@ impl Emulator for Core {
         if bytes.len() != self.state_bytes {
             return Err(SnapshotError::Length.into());
         }
-        let snapshot = self.machine.snapshot();
-        if snapshot.len() != self.state_bytes {
-            return Err(SnapshotError::Length.into());
-        }
-        bytes.copy_from_slice(&snapshot);
+        self.machine.encode(bytes)?;
         Ok(())
     }
 

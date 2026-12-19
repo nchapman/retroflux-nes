@@ -1,30 +1,11 @@
 //! Scoped, candidate-only register observations. Not part of machine state.
 
+use retroflux_trace::registers;
+pub use retroflux_trace::registers::{Access, Register};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-
-/// Observed data bits for one direction of a byte-wide bus access.
-#[derive(Debug, Default)]
-pub struct Access {
-    /// Accesses, including repeats.
-    pub count: u64,
-    /// Bit positions observed clear at least once.
-    pub seen_zero: u8,
-    /// Bit positions observed set at least once.
-    pub seen_one: u8,
-}
-
-/// Data at one register address.
-#[derive(Debug, Default)]
-pub struct Register {
-    /// Values returned on reads.
-    pub reads: Access,
-    /// Values driven on writes, not necessarily accepted.
-    pub writes: Access,
-}
 
 /// Addresses with at least one observation, in numeric order.
-pub type Rows = BTreeMap<u32, Register>;
+pub type Rows = registers::Rows<u32>;
 
 thread_local! {
     static OBSERVATIONS: RefCell<Option<Rows>> = const { RefCell::new(None) };
@@ -53,23 +34,20 @@ pub(crate) fn active() -> bool {
     OBSERVATIONS.with_borrow(Option::is_some)
 }
 
-fn observe(address: u32, value: u8, select: fn(&mut Register) -> &mut Access) {
+pub(crate) fn read(address: u32, value: u8) {
     OBSERVATIONS.with_borrow_mut(|current| {
         if let Some(rows) = current {
-            let access = select(rows.entry(address).or_default());
-            access.count += 1;
-            access.seen_zero |= !value;
-            access.seen_one |= value;
+            registers::read(rows, address, value);
         }
     });
 }
 
-pub(crate) fn read(address: u32, value: u8) {
-    observe(address, value, |r| &mut r.reads);
-}
-
 pub(crate) fn write(address: u32, value: u8) {
-    observe(address, value, |r| &mut r.writes);
+    OBSERVATIONS.with_borrow_mut(|current| {
+        if let Some(rows) = current {
+            registers::write(rows, address, value);
+        }
+    });
 }
 
 #[cfg(test)]

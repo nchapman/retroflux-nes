@@ -1,7 +1,7 @@
 //! Scalar checks of the packed renderer, independent of games or frame timing.
 
 use super::*;
-use crate::snapshot::{Pack, Reader, Writer};
+use crate::snapshot::{Pack, Reader};
 
 fn patterned_cart() -> Cartridge {
     let mut cart = tests::cart();
@@ -85,8 +85,7 @@ fn packed_spans_match_scalar_fetches_across_scroll_and_palette_changes() {
             assert_eq!(fast.raster.pline, slow.raster.pline);
             assert_eq!(fast.raster.bg, slow.raster.bg, "seed {seed}, tile {last}");
             if last == 10 {
-                let mut bytes = Vec::new();
-                fast.put(&mut Writer::new(&mut bytes));
+                let bytes = fast.record();
                 fast.reset();
                 fast.get(&mut Reader::new(&bytes)).unwrap();
             }

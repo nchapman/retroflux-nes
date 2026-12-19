@@ -9,6 +9,9 @@
 /// Bus operations the CPU performs. The machine implements this over RAM,
 /// registers, the PPU, the APU and the cartridge.
 pub trait Bus {
+    /// Scope store attribution to instruction execution, excluding interrupt entry.
+    #[cfg(feature = "watch")]
+    fn instruction_pc(&mut self, _pc: Option<u16>) {}
     /// Read a byte at `addr`; `ts` is the current CPU cycle timestamp.
     fn read(&mut self, addr: u16, ts: u64) -> u8;
     /// Start an instruction; a bus may also look ahead in immutable memory.
@@ -197,8 +200,12 @@ impl Cpu {
         if dma != 0 {
             self.ts += dma as u64;
         }
+        #[cfg(feature = "watch")]
+        bus.instruction_pc(Some(self.pc));
         self.pc = self.pc.wrapping_add(1);
         self.exec(op, bus);
+        #[cfg(feature = "watch")]
+        bus.instruction_pc(None);
         (self.ts - start) as u32
     }
 

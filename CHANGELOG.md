@@ -8,4 +8,4 @@
   and RetroArch metadata generation.
 
 See [release preparation](RELEASE.md) for qualification and distribution
-requirements. This release ships source only.
+requirements. Desktop binaries and corresponding source are available on the release page.

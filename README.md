@@ -27,7 +27,8 @@ CI runs the three ROM-free gates above. `check` includes synthetic native/export
 parity tests. `doctor:public` checks project metadata and public pins, not
 private files or emulator behavior. `build:export` builds the locked release
 workspace. Keep `Cargo.lock` committed.
-`mise run lint:complexity` and `mise run lint:strict` are advisory reviews.
+See [quality checks](docs/quality.md) for coverage, dependency audits,
+advisory lints and ROM-free benchmark comparisons.
 With the Retroflux frontend on PATH, try the debug build (Linux: use `.so`):
 
 ```sh
@@ -47,8 +48,8 @@ build does not rewrite it. Supply the trusted pinned reference and restore the
 mise run release:check
 ```
 
-This runs `check`, `doctor:public`, then `verify:full` in order. It does not
-publish. For diagnosis, run these separately:
+This runs `check`, `doctor:public`, `audit`, `coverage` and `verify:full`
+in order. It does not publish. For diagnosis, run these separately:
 
 - `mise run build:export` then `mise run doctor` checks local acceptance inputs.
 - `mise run verify` builds and compares all 50 NTSC routes and 7 TAS movies.

@@ -2,7 +2,7 @@
 
 Read [PLAN.md](PLAN.md) for scope and [ROADMAP.md](ROADMAP.md) for the next
 milestone. Keep one Rust machine behind the native SDK and libretro export.
-The starter bar and tone test the wiring, not the target hardware.
+Use original cartridge probes for public machine and adapter tests.
 
 ## Start with Retroflux Lab
 

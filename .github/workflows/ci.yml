@@ -28,5 +28,10 @@ jobs:
           cache: false
 
       - run: mise run check
+      - name: Report native coverage
+        run: |
+          mise exec -- rustup component add llvm-tools-preview
+          mise exec -- cargo install --locked --version 0.9.1 cargo-llvm-cov
+          mise run coverage
       - run: mise run doctor:public
       - run: mise run build:export

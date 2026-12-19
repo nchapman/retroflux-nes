@@ -1,0 +1,98 @@
+name: Export build preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.99.0'
+
+jobs:
+  export:
+    name: Build and inspect ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            library: retroflux_nes_libretro.dll
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            library: libretroflux_nes_libretro.dylib
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            library: libretroflux_nes_libretro.so
+          - runner: ubuntu-24.04
+            target: aarch64-linux-android # arm64-v8a
+            library: libretroflux_nes_libretro.so
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      LIBRARY: target/${{ matrix.target }}/release/${{ matrix.library }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust and target
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+
+      - name: Configure hosted Android NDK (API 24)
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          bin="${ANDROID_NDK_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="$bin/aarch64-linux-android24-clang"
+          test -x "$cc"
+          test -x "$bin/llvm-ar"
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc"
+            echo "CC_aarch64_linux_android=$cc"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release cdylib only
+        run: |
+          cargo build --locked --release --target "$TARGET" --lib -p retroflux-nes-libretro
+          test -s "$LIBRARY"
+
+      # Static checks only. Loading the core and testing behavior require a matching host.
+      - name: Check binary architecture and required libretro exports
+        run: |
+          case "$TARGET" in
+            x86_64-pc-windows-msvc)
+              pe=$(llvm-readobj --file-headers --coff-exports "$LIBRARY" | tr -d '\r')
+              grep -F 'Machine: IMAGE_FILE_MACHINE_AMD64' <<< "$pe"
+              grep -F 'IMAGE_FILE_DLL' <<< "$pe"
+              exports=$(awk '$1 == "Name:" {print $2}' <<< "$pe")
+              ;;
+            aarch64-apple-darwin)
+              file "$LIBRARY" | grep -F 'Mach-O 64-bit dynamically linked shared library arm64'
+              exports=$(nm -gUj "$LIBRARY" | sed 's/^_//')
+              ;;
+            x86_64-unknown-linux-gnu|aarch64-linux-android)
+              machine='Advanced Micro Devices X86-64'
+              if [[ "$TARGET" == aarch64-linux-android ]]; then machine=AArch64; fi
+              header=$(readelf -h "$LIBRARY")
+              grep -E 'Class: +ELF64' <<< "$header"
+              grep -E 'Type: +DYN' <<< "$header"
+              grep -E "Machine: +$machine" <<< "$header"
+              exports=$(readelf --dyn-syms --wide "$LIBRARY" | awk '
+                $4 == "FUNC" && $5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" {print $8}')
+              ;;
+          esac
+          for symbol in retro_api_version retro_init retro_deinit retro_get_system_info \
+            retro_get_system_av_info retro_set_environment retro_set_video_refresh \
+            retro_set_audio_sample retro_set_audio_sample_batch retro_set_input_poll \
+            retro_set_input_state retro_set_controller_port_device retro_reset retro_run \
+            retro_serialize_size retro_serialize retro_unserialize retro_cheat_reset \
+            retro_cheat_set retro_load_game retro_load_game_special retro_unload_game \
+            retro_get_region retro_get_memory_data retro_get_memory_size; do
+            grep -Fxq "$symbol" <<< "$exports" || { echo "Missing export: $symbol"; exit 1; }
+          done

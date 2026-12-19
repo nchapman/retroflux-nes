@@ -8,12 +8,19 @@ run = "sh tools/lab.sh"
 [tasks.build]
 run = "cargo build --locked --workspace"
 
+[tasks.conformance]
+description = "Exercise the trusted host export and generate RetroArch metadata (set RETROFLUX_LAB)"
+run = "python3 -B tools/conformance.py"
+
 [tasks.test]
 run = "cargo test --locked --workspace"
 
 [tasks.audit]
 description = "Check locked dependencies, advisory data, sources and licenses"
-run = "cargo deny --locked --workspace --all-features check"
+run = [
+    "cargo deny --locked --workspace --all-features check",
+    "python3 -B tools/audit_export.py",
+]
 
 [tasks."coverage:registers"]
 description = "Report native register accesses for the full frozen acceptance group (private)"
@@ -62,6 +69,7 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
+    "cargo test --locked --example conformance",
     "cargo test --locked --features registers --lib --example registers",
 ]
 

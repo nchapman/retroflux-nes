@@ -35,6 +35,9 @@ With the Retroflux frontend on PATH, try the debug build (Linux: use `.so`):
 retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --frames 60 game.nes
 ```
 
+See [v0.1 release preparation](RELEASE.md) for the original test cartridge,
+export checks, RetroArch metadata and remaining distribution gates.
+
 ## Release preflight
 
 Use the pinned Lab (unset `RETROFLUX_LAB`). Copy `retroflux.local.example.toml`

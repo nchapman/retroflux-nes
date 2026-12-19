@@ -23,9 +23,11 @@ window and at the first event that must stop it.
 - `mise run audit` needs `cargo-deny` (tested with 0.22.3) and current
   RustSec data. It checks advisories, licenses, duplicate versions and
   sources, including development dependencies. Inspect warnings and review
-  [the policy](../deny.toml) on lockfile changes. The license check excludes
-  unpublished packages, including this workspace and the pinned SDK. Review
-  those manually and resolve distribution rights separately.
+  [the policy](../deny.toml) on lockfile changes. Cargo-deny excludes unpublished packages
+  from its license check. The [export check](../tools/audit_export.py) also
+  reviews exact license expressions for the locked normal/build dependencies
+  on all targets, including the SDK. It does not clear the core's own sources,
+  native libraries or binary distribution rights.
 
 Install both tools before `mise run release:check`, which also needs trusted
 private inputs. A public check cannot establish frozen gameplay parity.

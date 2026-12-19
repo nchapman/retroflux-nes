@@ -436,6 +436,13 @@ fn save_window(rom: &Rom, prg_ram: usize) -> (usize, usize) {
 /// A loaded cartridge with its runtime mapper state.
 #[derive(Clone, Debug)]
 pub struct Cartridge {
+    // Derived at bank switches, never serialized. A non-ROM MMC5 slot
+    // uses usize::MAX, so a checked ROM lookup falls back to the device.
+    pub(crate) rows: crate::ppu::Rows,
+    prg_base: [usize; 4],
+    chr_base: [usize; 8],
+    sprite_base: [usize; 8],
+    nt_base: [usize; 4],
     prg: Vec<u8>,
     chr: Vec<u8>,
     prg_ram: Vec<u8>,
@@ -484,21 +491,20 @@ impl crate::snapshot::Pack for Cartridge {
         crate::snapshot::Pack::get(&mut self.mmc3, r)?;
         crate::snapshot::Pack::get(&mut self.mmc5, r)?;
         crate::snapshot::Pack::get(&mut self.ex_ram, r)?;
-        let window = |slot: Mmc5Slot, len: usize| match slot {
-            Mmc5Slot::Open => true,
-            Mmc5Slot::Rom(o) | Mmc5Slot::Wram(o) => {
-                o.checked_add(0x2000).is_some_and(|end| end <= len)
-            }
+        let window = |slot: Mmc5Slot| {
+            let (offset, len) = match slot {
+                Mmc5Slot::Open => return true,
+                Mmc5Slot::Rom(o) => (o, self.prg.len()),
+                Mmc5Slot::Wram(o) => (o, self.prg_ram.len()),
+            };
+            offset.checked_add(0x2000).is_some_and(|end| end <= len)
         };
-        let prg = self.prg.len();
-        let slots = [
-            (self.mmc5.slot6000, self.prg_ram.len()),
-            (self.mmc5.layout[0], prg),
-            (self.mmc5.layout[1], prg),
-            (self.mmc5.layout[2], prg),
-            (self.mmc5.layout[3], prg),
-        ];
-        if slots.iter().all(|&(slot, len)| window(slot, len)) {
+        if !matches!(self.mmc5.slot6000, Mmc5Slot::Rom(_))
+            && window(self.mmc5.slot6000)
+            && self.mmc5.layout.into_iter().all(window)
+        {
+            self.rows.invalidate();
+            self.sync_banks();
             Ok(())
         } else {
             Err(crate::snapshot::SnapshotError::Value("slot"))
@@ -551,7 +557,12 @@ impl Cartridge {
             Vec::new()
         };
         let (save_offset, save_len) = save_window(rom, prg_ram);
-        Ok(Self {
+        let mut cart = Self {
+            rows: crate::ppu::Rows::new(),
+            prg_base: [0; 4],
+            chr_base: [0; 8],
+            sprite_base: [0; 8],
+            nt_base: [0; 4],
             prg: rom.prg.clone(),
             chr: rom.chr.clone(),
             prg_ram: vec![0u8; prg_ram],
@@ -571,7 +582,9 @@ impl Cartridge {
             mmc5: Mmc5::power(rom.prg.len(), prg_ram >> 13),
             ex_ram: [0; 1024],
             bus_conflicts: matches!(rom.mapper, 2 | 3) && rom.nes2 && rom.submapper == 2,
-        })
+        };
+        cart.sync_banks();
+        Ok(cart)
     }
 
     /// The battery-backed window of work RAM, empty for a header without a
@@ -590,6 +603,7 @@ impl Cartridge {
     pub fn reset(&mut self) {
         if self.mapper == 4 {
             self.mmc3.reset();
+            self.sync_banks();
         }
     }
 
@@ -911,6 +925,7 @@ impl Cartridge {
     /// Read a nametable byte at PPU `addr` (`$2000-$3EFF`): MMC5 picks per
     /// slot between either kilobyte of VRAM, its external RAM and the fill
     /// page; every other board follows the header's mirroring.
+    #[inline]
     pub fn nametable_read(&self, addr: u16, vram: &[u8]) -> u8 {
         if self.mapper == 5 {
             let within = addr as usize & 0x3ff;
@@ -921,8 +936,8 @@ impl Cartridge {
                 _ => self.mmc5_fill(within),
             };
         }
-        let off = self.nametable_offset(addr, vram.len());
-        vram[off & 0x7ff]
+        let base = self.nt_base[(addr as usize >> 10) & 3];
+        vram[base | (addr as usize & 0x3ff)]
     }
 
     /// The fill page byte at `within` (`$0000-$03FF`): the tile number, then
@@ -1023,16 +1038,86 @@ impl Cartridge {
         if addr < 0x8000 {
             return self.prg_ram_read(addr);
         }
+        self.read_prg(addr).unwrap_or(0)
+    }
+
+    /// Program fetch after the CPU bus has excluded low memory.
+    #[inline(always)]
+    pub(crate) fn read_prg(&self, addr: u16) -> Option<u8> {
+        let base = self.prg_base[(addr as usize >> 13) & 3];
+        self.prg.get(base | (addr as usize & 0x1fff)).copied()
+    }
+
+    /// Only immutable PRG; stop at the first possible bank boundary.
+    #[inline]
+    pub(crate) fn code_window(&self, pc: u16) -> &[u8] {
+        if pc < 0x8000 {
+            return &[];
+        }
+        let base = self.prg_base[(pc as usize >> 13) & 3];
+        if base == usize::MAX {
+            return &[];
+        }
+        &self.prg[base + (pc as usize & 0x1fff)..base + 0x2000]
+    }
+
+    pub(crate) fn nt_page(&self, addr: u16) -> usize {
+        self.nt_base[(addr as usize >> 10) & 3]
+    }
+
+    pub(crate) fn cacheable_nametables(&self) -> bool {
+        // MMC5 ExRAM and fill pages aren't described by the console's VRAM.
+        self.mapper != 5 || self.mmc5.nt & 0xaa == 0
+    }
+
+    #[inline]
+    fn bg_pages(&self, sprite16: bool) -> &[usize; 8] {
+        if self.mapper == 5 && !sprite16 && !self.mmc5.chr_b_mode {
+            &self.sprite_base
+        } else {
+            &self.chr_base
+        }
+    }
+
+    pub(crate) fn pattern_banks(&self, ctrl: u8) -> [usize; 4] {
+        self.bg_pages(ctrl & 0x20 != 0).as_chunks::<4>().0[usize::from(ctrl & 0x10 != 0)]
+    }
+
+    fn sync_banks(&mut self) {
+        let len = self.chr_image().len();
+        if self.mapper == 5 {
+            self.prg_base = self.mmc5.layout.map(|slot| match slot {
+                Mmc5Slot::Rom(base) if base & 0x1fff == 0 => base,
+                _ => usize::MAX,
+            });
+            self.nt_base = std::array::from_fn(|i| usize::from(self.mmc5.nt >> (i * 2) & 1) << 10);
+            self.sprite_base = std::array::from_fn(|i| {
+                let addr = i as u16 * 0x400;
+                let (bank, size) = self.mmc5_chr_a(addr);
+                chr_offset(bank, size, addr, len)
+            });
+        } else {
+            self.prg_base = std::array::from_fn(|i| self.prg_offset(0x8000 + (i as u16) * 0x2000));
+            self.nt_base =
+                std::array::from_fn(|i| self.nametable_offset(i as u16 * 0x400, 2048) & 0x400);
+        }
+        self.chr_base = std::array::from_fn(|i| {
+            let addr = i as u16 * 0x400;
+            let (bank, size) = self.chr_bank(addr);
+            chr_offset(bank, size, addr, len)
+        });
+    }
+
+    fn prg_offset(&self, addr: u16) -> usize {
         let half = (addr & 0x3fff) as usize;
-        let index = match self.mapper {
+        (match self.mapper {
             1 => self.mmc1_prg_bank(addr) * 0x4000 + half,
             4 => self.mmc3_prg_bank(addr) * 0x2000 + (addr & 0x1fff) as usize,
-            2 if addr < 0xc000 => self.latch * 0x4000 + half,
+            2 if addr < 0xc000 => self.latch.wrapping_mul(0x4000) + half,
             2 => self.prg.len() - 0x4000 + half,
             7 => (self.latch & 0x0f) * 0x8000 + (addr & 0x7fff) as usize,
             _ => (addr & 0x7fff) as usize,
-        } & (self.prg.len() - 1);
-        self.prg.get(index).copied().unwrap_or(0)
+        }) & (self.prg.len() - 1)
     }
 
     /// Write to the CPU bus at `$6000-$FFFF`: PRG RAM accepts writes where
@@ -1043,18 +1128,25 @@ impl Cartridge {
         if self.mapper == 5 {
             if addr >= 0x4020 {
                 self.mmc5_write(addr, value);
+                if matches!(addr, 0x5100 | 0x5101 | 0x5105 | 0x5114..=0x5117 | 0x5120..=0x512b) {
+                    self.sync_banks();
+                }
             }
             return;
         }
         if (0x6000..0x8000).contains(&addr) && self.cpu_mapped(addr) {
             self.prg_ram_write(addr, value);
         }
+        let remap = self.write_catches_up(addr, value, ts);
         match self.mapper {
             1 if addr >= 0x8000 => self.mmc1.write(addr, value, ts),
             2 | 3 if addr >= 0x8000 => self.latch = self.latched(addr, value),
             4 if addr >= 0x8000 => self.mmc3_write(addr, value),
             7 if addr >= 0x4020 => self.latch = self.latched(addr, value),
             _ => {}
+        }
+        if remap {
+            self.sync_banks();
         }
     }
 
@@ -1122,26 +1214,35 @@ impl Cartridge {
     /// Read from the PPU bus at `$0000-$1FFF` for a sprite fetch: MMC5's
     /// sprite set, whatever set the CPU's window shows.
     pub fn ppu_read_sprite(&self, addr: u16) -> u8 {
-        let (bank, size) = if self.mapper == 5 {
-            self.mmc5_chr_a(addr)
+        let pages = if self.mapper == 5 {
+            &self.sprite_base
         } else {
-            self.chr_bank(addr)
+            &self.chr_base
         };
-        let image = self.chr_image();
-        image[chr_offset(bank, size, addr, image.len())]
+        self.pattern_byte(pages, addr)
     }
 
     /// Read from the PPU bus at `$0000-$1FFF` for a background fetch, which
     /// MMC5 takes from the sprite set while sprites are 8x8 and no background
     /// register has been written since a sprite one.
+    #[inline]
     pub fn ppu_read_bg(&self, addr: u16, sprite16: bool) -> u8 {
-        let (bank, size) = if self.mapper == 5 && !sprite16 && !self.mmc5.chr_b_mode {
-            self.mmc5_chr_a(addr)
-        } else {
-            self.chr_bank(addr)
-        };
+        self.pattern_byte(self.bg_pages(sprite16), addr)
+    }
+
+    /// Both planes of a background tile lie in the same 1 KiB page.
+    #[inline]
+    pub(crate) fn background_planes(&self, addr: u16, sprite16: bool) -> (u8, u8) {
+        let base = self.bg_pages(sprite16)[(addr as usize >> 10) & 7];
+        let offset = base | (addr as usize & 0x3f7);
         let image = self.chr_image();
-        image[chr_offset(bank, size, addr, image.len())]
+        (image[offset], image[offset | 8])
+    }
+
+    #[inline]
+    fn pattern_byte(&self, pages: &[usize; 8], addr: u16) -> u8 {
+        let base = pages[(addr as usize >> 10) & 7];
+        self.chr_image()[base | (addr as usize & 0x3ff)]
     }
 
     /// Write to the PPU bus at `$0000-$1FFF` (only CHR RAM accepts writes).
@@ -1153,7 +1254,10 @@ impl Cartridge {
                 self.chr_bank(addr)
             };
             let index = chr_offset(bank, size, addr, self.chr_ram.len());
-            if let Some(slot) = self.chr_ram.get_mut(index) {
+            if let Some(slot) = self.chr_ram.get_mut(index)
+                && *slot != value
+            {
+                self.rows.invalidate();
                 *slot = value;
             }
         }
@@ -1913,6 +2017,37 @@ mod tests {
         cart.mmc5.layout[0] = Mmc5Slot::Rom(cart.prg.len() - 0x2000);
         Pack::get(&mut back, &mut Reader::new(&record(&cart))).unwrap();
         assert_eq!(back.mmc5.layout[0], Mmc5Slot::Rom(cart.prg.len() - 0x2000));
+    }
+
+    #[test]
+    fn restored_mmc5_windows_use_the_backing_image_size() {
+        use crate::snapshot::{Pack, Reader, SnapshotError, Writer};
+        let mut cart = board(5, 8, 1, None);
+        let mut back = cart.clone();
+        let mut restore = |cart: &Cartridge| {
+            let mut bytes = Vec::new();
+            cart.put(&mut Writer::new(&mut bytes));
+            back.get(&mut Reader::new(&bytes))
+        };
+        for slot in 0..4 {
+            let original = cart.mmc5.layout[slot];
+            cart.mmc5.layout[slot] = Mmc5Slot::Wram(cart.prg_ram.len());
+            assert_eq!(restore(&cart), Err(SnapshotError::Value("slot")));
+            cart.mmc5.layout[slot] = original;
+        }
+        cart.mmc5.slot6000 = Mmc5Slot::Rom(0);
+        assert_eq!(restore(&cart), Err(SnapshotError::Value("slot")));
+
+        let mut small = board(5, 2, 1, None);
+        let mut restored = small.clone();
+        small.cpu_write(0x5100, 3, 0);
+        small.cpu_write(0x5114, 7, 1);
+        small.prg_ram[0xffff] = 0x42;
+        let mut bytes = Vec::new();
+        small.put(&mut Writer::new(&mut bytes));
+        restored.get(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(restored.cpu_read(0x9fff), 0x42);
+        assert!(restored.code_window(0x8000).is_empty());
     }
 
     #[test]

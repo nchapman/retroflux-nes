@@ -41,6 +41,27 @@ press Enter first and sample a second later. The measured loop then runs from
 power-on at full speed, so a long `tas` case gives the most time to sample.
 Recheck the full suite after a change.
 
+## What can be skipped
+
+- CPU execution runs to the next PPU event. Register accesses still use the
+  instruction timestamp. The bus resamples interrupt lines after device I/O,
+  PPU events and APU hooks, rather than after every RAM or ROM access.
+  `src/cpu/idle.rs` folds only whole iterations of
+  read-only loops in a single immutable PRG window, stopping before the
+  next sound hook or possible wake-up. Status reads require an additional
+  check that the latches and raster cannot change. Tests compare registers,
+  bus values and timestamps with single stepping.
+- `src/board.rs` resolves PRG, pattern and nametable pages on bank changes.
+  MMC5 RAM and unmapped slots never supply instruction windows. Restoring
+  a snapshot rebuilds the tables rather than reading cached offsets from it.
+- `src/ppu/rows.rs` reuses uninterrupted background rows only when both
+  nametable rows, attributes, palette, scroll address and pattern mapping
+  still match. Fine X selects a slice of the cached pixels. CHR RAM edits
+  invalidate the cache; split lines use progressive rendering. Tests in
+  `src/ppu/differential.rs` compare against scalar fetches. Final RGB rows
+  are reused only if the composed indices and emphasis match, and never
+  across a reset or restore.
+
 ## Correctness checks for the fast paths
 
 - `src/machine.rs` and `src/board.rs` time mapper writes, MMC3 hooks and MMC5

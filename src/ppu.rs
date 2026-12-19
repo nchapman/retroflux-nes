@@ -11,6 +11,9 @@
 //! Two power-on frames run the CPU without a vblank flag, NMI or drawing
 //! and present a plain backdrop image (`ppudead`).
 
+mod rows;
+pub(crate) use rows::Rows;
+
 use crate::board::Cartridge;
 use crate::snapshot::snapshot_record;
 use crate::tables::{EMPHASIS, PALETTE};
@@ -109,6 +112,10 @@ pub struct Ppu {
     /// Colour emphasis in force when each scanline was finished.
     emph_lines: [u8; LINES],
     raster: Raster,
+    // Host output is absent from snapshots. Only a complete machine frame
+    // can establish that the previous RGB buffer matches its index rows.
+    pub(crate) rgb_valid: bool,
+    unchanged: [bool; LINES],
 }
 
 snapshot_record!(Ppu {
@@ -229,6 +236,8 @@ impl Ppu {
             frame: vec![0; WIDTH * HEIGHT],
             pixels: vec![0; 256 * LINES],
             emph_lines: [0; LINES],
+            rgb_valid: false,
+            unchanged: [false; LINES],
             raster: Raster {
                 armed_at: 0,
                 hook_pending: false,
@@ -261,6 +270,7 @@ impl Ppu {
         self.temp_addr = 0;
         self.refresh_addr = 0;
         self.vtoggle = 0;
+        self.rgb_valid = false;
         self.ppudead = 2;
         self.kook = 0;
         self.raster.active = false;
@@ -291,6 +301,7 @@ impl Ppu {
         VIS_START - self.kook as u32
     }
 
+    #[cfg(test)]
     /// Frame dot at which visible scanline `n` reaches offset `off`.
     fn line_dot(&self, n: usize, off: u32) -> u32 {
         self.vis_base() + n as u32 * DOTS_PER_LINE + off
@@ -316,28 +327,47 @@ impl Ppu {
     /// the frame ended. The cartridge's scanline hook fires where the reference
     /// calls its hblank IRQ hook.
     pub fn advance(&mut self, target: u32, cart: &mut Cartridge) -> bool {
+        // Public callers can mutate the frame buffer between calls.
+        self.rgb_valid = false;
+        self.advance_from(self.deadline(), target, cart).is_none()
+    }
+
+    /// Consume due events and return the next deadline, or None at frame end.
+    pub(crate) fn advance_from(
+        &mut self,
+        mut next: u32,
+        target: u32,
+        cart: &mut Cartridge,
+    ) -> Option<u32> {
         let end = self.frame_dots();
-        let target = target.min(end);
-        if self.ppudead != 0 {
-            if target >= end {
-                self.end_frame(cart);
-                return true;
-            }
-            self.dots = target;
-            return false;
-        }
-        loop {
-            let next = self.next_event();
-            if next > target {
-                self.dots = target;
-                return false;
-            }
+        while next <= target {
             self.dots = next;
             if next >= end {
                 self.end_frame(cart);
-                return true;
+                return None;
             }
             self.fire_event(cart);
+            next = self.next_event();
+        }
+        self.dots = target;
+        Some(next)
+    }
+
+    /// First boundary requiring PPU work. Warm-up has no intermediate events.
+    pub(crate) fn deadline(&self) -> u32 {
+        if self.ppudead != 0 {
+            self.frame_dots()
+        } else {
+            self.next_event()
+        }
+    }
+
+    /// Without register accesses or mapper IRQs, only NMI can wake the CPU.
+    pub(crate) fn idle_deadline(&self) -> u32 {
+        if self.ppudead == 0 && self.dots < NMI_DOT {
+            NMI_DOT
+        } else {
+            self.frame_dots()
         }
     }
 
@@ -345,29 +375,27 @@ impl Ppu {
     fn next_event(&self) -> u32 {
         let d = self.dots;
         let base = self.vis_base();
-        let mut next = self.frame_dots();
-        for ev in [VB_SET, NMI_DOT, VB_CLEAR, PRERENDER_HOOK, ADDR_RELOAD, base] {
-            if ev > d {
-                next = next.min(ev);
+        if d < base {
+            for ev in [VB_SET, NMI_DOT, VB_CLEAR, PRERENDER_HOOK, ADDR_RELOAD] {
+                if ev > d {
+                    return ev;
+                }
             }
+            return base;
         }
-        let rel = d.saturating_sub(base);
-        let (n, off) = (rel / DOTS_PER_LINE, rel % DOTS_PER_LINE);
-        let (n, off) = if off < RENDER_DOT {
-            (n, RENDER_DOT)
+        let off = (d - base) % DOTS_PER_LINE;
+        let at = if off < RENDER_DOT {
+            RENDER_DOT
         } else if off < HRELOAD_DOT {
-            (n, HRELOAD_DOT)
+            HRELOAD_DOT
         } else if off < IRQ_DOT {
-            (n, IRQ_DOT)
+            IRQ_DOT
         } else if off < ARM_DOT {
-            (n, ARM_DOT)
+            ARM_DOT
         } else {
-            (n + 1, LINE_HOOK_DOT)
+            DOTS_PER_LINE
         };
-        if (n as usize) < LINES {
-            next = next.min(self.line_dot(n as usize, off));
-        }
-        next
+        d - off + at
     }
 
     fn fire_event(&mut self, cart: &mut Cartridge) {
@@ -443,6 +471,7 @@ impl Ppu {
             self.ppudead -= 1;
         } else {
             self.convert();
+            self.rgb_valid = true;
             self.drawn = true;
             self.kook ^= 1;
             // Past the last visible line: MMC5 ends its scanline count here.
@@ -524,8 +553,8 @@ impl Ppu {
     }
 
     /// Dot 256 of visible line `n`: finish the line, composite sprites and fetch the next line's.
-    fn finish_line(&mut self, n: usize, cart: &Cartridge) {
-        self.refresh_line(LINE_END, cart);
+    fn finish_line(&mut self, n: usize, cart: &mut Cartridge) {
+        self.finish_background(cart);
         // The reference's line end also advances the scroll when the last catch-up
         // had already drawn every tile before the fix-up point.
         if self.raster.tofix {
@@ -564,42 +593,104 @@ impl Ppu {
         if self.rendering() && self.mask & 1 != 0 {
             and = 0x30;
         }
-        let row = n * 256;
-        for x in 0..256 {
-            self.pixels[row + x] = (self.raster.bg[x] & and) | or;
+        let row = &mut self.pixels[n * WIDTH..][..WIDTH];
+        let mut resolved = [0; WIDTH];
+        for (pixel, &bg) in resolved.iter_mut().zip(&self.raster.bg) {
+            *pixel = (bg & and) | or;
         }
+        self.unchanged[n] = self.emph_lines[n] == self.mask >> 5 && row == resolved;
+        row.copy_from_slice(&resolved);
         self.emph_lines[n] = self.mask >> 5;
     }
 
     fn convert(&mut self) {
-        for y in 0..HEIGHT {
+        for (y, dst) in self
+            .frame
+            .as_chunks_mut::<WIDTH>()
+            .0
+            .iter_mut()
+            .take(HEIGHT)
+            .enumerate()
+        {
             let sy = y + CROP;
-            let e = self.emph_lines[sy] as usize;
-            let row = sy * 256;
-            for x in 0..WIDTH {
-                let color = (self.pixels[row + x] & 0x3f) as usize;
-                let rgb = PALETTE[color];
-                self.frame[y * WIDTH + x] = if e == 0 { rgb } else { emph(rgb, e) };
+            if self.rgb_valid && self.unchanged[sy] {
+                continue;
+            }
+            let palette = &COLORS[usize::from(self.emph_lines[sy] & 7)];
+            let src = &self.pixels[sy * WIDTH..][..WIDTH];
+            if self.emph_lines[sy] == 0 {
+                for (out, &[a, b]) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0)
+                {
+                    *out = PAIRS[usize::from(a & 63) | (usize::from(b & 63) << 6)];
+                }
+            } else {
+                for (rgb, &pixel) in dst.iter_mut().zip(src) {
+                    *rgb = palette[usize::from(pixel & 0x3f)];
+                }
             }
         }
+        self.unchanged.fill(false);
     }
 
     // ----- background -----------------------------------------------------
 
-    fn render_tiles(&mut self, firsttile: i32, lasttile: i32, cart: &Cartridge) {
-        let xo = self.x_offset as u32;
-        let mut fetch_addr = self.refresh_addr;
-        let vofs = (u32::from(self.ctrl & 0x10) << 8) | u32::from((fetch_addr >> 12) & 7);
+    fn render_span(&mut self, firsttile: i32, lasttile: i32, cart: &Cartridge, shift: u8) {
+        let mut addr = self.refresh_addr;
+        let vofs = (u16::from(self.ctrl & 0x10) << 8) | ((addr >> 12) & 7);
+        let sprite16 = self.ctrl & 0x20 != 0;
         let mut p = self.raster.pline;
-        for x1 in firsttile..lasttile {
-            if x1 >= 2 {
-                self.emit_pixels(p, xo);
+        let [mut lo, mut hi] = self.raster.pshift;
+        let mut latch = self.raster.atlatch;
+        // Decode buffered patterns with the palette in force at *emission*, even
+        // if the CPU changed it or fine X since the last batch of fetches.
+        let palettes = background_palettes(&self.pal);
+        let mut left = tile_pixels(&palettes, latch, lo >> 8, hi >> 8);
+        let mut attr = 0;
+        for x in firsttile..lasttile {
+            let right = tile_pixels(&palettes, latch >> 2, lo, hi);
+            if x >= 2 {
+                if let Some(dst) = self.raster.bg.get_mut(p..p + 8) {
+                    // Shift the pair by whole pixels. Split the left shift so
+                    // fine X = 0 never shifts a u64 by 64.
+                    let pixels = (left >> shift) | ((right << 8) << (56 - shift));
+                    dst.copy_from_slice(&pixels.to_le_bytes());
+                }
                 p += 8;
             }
-            self.fetch_tile(&mut fetch_addr, vofs, cart);
+            left = right;
+
+            let nt = addr & 0x0fff;
+            let tile = cart.nametable_read(0x2000 | nt, &self.vram);
+            // Each attribute byte covers four adjacent tiles. Never reuse it
+            // across a CPU access, which can change RAM or mapper state.
+            if x == firsttile || nt & 3 == 0 {
+                let a = 0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7);
+                attr = cart.nametable_read(a, &self.vram) >> ((nt >> 4) & 4);
+            }
+            let cc = (attr >> (nt & 2)) & 3;
+            latch = (latch >> 2) | (cc << 2);
+            let vadr = (u16::from(tile) << 4) | vofs;
+            let (a, b) = cart.background_planes(vadr, sprite16);
+            lo = (lo << 8) | u32::from(a);
+            hi = (hi << 8) | u32::from(b);
+            if addr & 0x1f == 0x1f {
+                addr ^= 0x041f;
+            } else {
+                addr += 1;
+            }
         }
-        self.refresh_addr = fetch_addr;
+        self.refresh_addr = addr;
+        self.raster.pshift = [lo, hi];
+        self.raster.atlatch = latch;
         self.raster.pline = p;
+    }
+
+    fn render_tiles(&mut self, firsttile: i32, lasttile: i32, cart: &Cartridge) {
+        self.render_span(firsttile, lasttile, cart, (self.x_offset & 7) * 8);
         if firsttile <= 2 && lasttile > 2 && self.mask & 2 == 0 {
             self.raster.bg[..8].fill(self.pal[0] | BEHIND);
         }
@@ -610,48 +701,6 @@ impl Ppu {
             if end > start {
                 self.raster.bg[start..end].fill(self.pal[0] | BEHIND);
             }
-        }
-    }
-
-    /// Emit the 8 pixels of the oldest buffered tile at pixel offset `p` (past the line: nothing).
-    fn emit_pixels(&mut self, p: usize, xo: u32) {
-        let Some(dst) = self.raster.bg.get_mut(p..p + 8) else {
-            return;
-        };
-        let lo = (self.raster.pshift[0] >> (8 - xo)) & 0xff;
-        let hi = (self.raster.pshift[1] >> (8 - xo)) & 0xff;
-        let atl = self.raster.atlatch;
-        for (i, slot) in dst.iter_mut().enumerate() {
-            let i = i as u32;
-            let pattern = ((lo >> (7 - i)) & 1) | (((hi >> (7 - i)) & 1) << 1);
-            let attr = if i + xo < 8 { atl & 3 } else { (atl >> 2) & 3 };
-            let idx = ((u32::from(attr) << 2) | pattern) as usize;
-            *slot = self.pal[idx] | if idx & 3 == 0 { BEHIND } else { 0 };
-        }
-    }
-
-    /// Fetch the tile at `addr` and advance its coarse X scroll.
-    fn fetch_tile(&mut self, addr: &mut u16, vofs: u32, cart: &Cartridge) {
-        let nt = *addr & 0x0fff;
-        let tile = self.vram_read(0x2000 | nt, cart) as u32;
-        let attr = self.vram_read(
-            0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7),
-            cart,
-        );
-        let cc = (attr >> ((nt & 2) | ((nt >> 4) & 4))) & 3;
-        self.raster.atlatch = (self.raster.atlatch >> 2) | (cc << 2);
-        self.raster.pshift[0] <<= 8;
-        self.raster.pshift[1] <<= 8;
-        let vadr = (tile << 4) + vofs;
-        let sprite16 = self.ctrl & 0x20 != 0;
-        let lo = cart.ppu_read_bg(vadr as u16, sprite16);
-        let hi = cart.ppu_read_bg((vadr + 8) as u16, sprite16);
-        self.raster.pshift[0] |= lo as u32;
-        self.raster.pshift[1] |= hi as u32;
-        if *addr & 0x1f == 0x1f {
-            *addr ^= 0x041f;
-        } else {
-            *addr += 1;
         }
     }
 
@@ -723,10 +772,9 @@ impl Ppu {
         for x in start..256 {
             let s = self.raster.sprline[x];
             let opaque = s & NO_SPRITE == 0;
-            let front = s & BEHIND == 0 || self.raster.bg[x] & BEHIND != 0;
-            if opaque && front {
-                self.raster.bg[x] = s;
-            }
+            let bg = &mut self.raster.bg[x];
+            let front = (!s | *bg) & BEHIND != 0;
+            *bg = if opaque & front { s } else { *bg };
         }
     }
 
@@ -736,29 +784,32 @@ impl Ppu {
         self.raster.blurp = false;
         let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
         let vofs = u32::from(self.ctrl & 8 & (((self.ctrl & 0x20) ^ 0x20) >> 2)) << 9;
-        for i in 0..64 {
-            let (y, tile, attr, x) = self.oam_entry(i);
-            let t = (n as i32 - y as i32) as u32;
-            if t >= h {
-                continue;
-            }
-            if self.raster.numsprites == 8 {
-                self.status |= 0x20;
-                return;
-            }
-            if i == 0 {
-                self.raster.blurp = true;
-            }
-            let row = self.sprite_row(tile, attr, t, vofs) as u16;
-            let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
-            self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
-            self.raster.numsprites += 1;
+        // Let the compiler test all 64 Y coordinates in parallel. Clamp at
+        // line zero: sprites below the screen do not wrap to the top.
+        let first = n.saturating_sub(h - 1) as u8;
+        let span = n as u8 - first;
+        let entries = self.oam.as_chunks::<4>().0;
+        let mut visible = [0u8; 64];
+        for (hit, entry) in visible.iter_mut().zip(entries) {
+            *hit = u8::from(entry[0].wrapping_sub(first) <= span);
         }
-    }
-
-    fn oam_entry(&self, i: usize) -> (u8, u8, u8, u8) {
-        let e = &self.oam[i * 4..i * 4 + 4];
-        (e[0], e[1], e[2], e[3])
+        for (group, &flags) in visible.as_chunks::<8>().0.iter().enumerate() {
+            let mut hits = u64::from_le_bytes(flags);
+            while hits != 0 {
+                if self.raster.numsprites == 8 {
+                    self.status |= 0x20;
+                    return;
+                }
+                let i = group * 8 + hits.trailing_zeros() as usize / 8;
+                hits &= hits - 1;
+                let [y, tile, attr, x] = entries[i];
+                self.raster.blurp |= i == 0;
+                let row = self.sprite_row(tile, attr, n as u32 - u32::from(y), vofs) as u16;
+                let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
+                self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
+                self.raster.numsprites += 1;
+            }
+        }
     }
 
     /// CHR address of a sprite's pattern row `t` (0..16).
@@ -821,6 +872,17 @@ impl Ppu {
     }
 
     // ----- registers ------------------------------------------------------
+
+    /// Value of a repeated status read that cannot change any latch or
+    /// advance the raster before the next scheduled event.
+    pub(crate) fn stable_status(&self, cart: &Cartridge) -> Option<u8> {
+        (self.vtoggle == 0
+            && self.status & 0x80 == 0
+            && self.gen_latch & 0xe0 == self.status
+            && self.raster.sphitx == NO_HIT
+            && !cart.watches_line())
+        .then_some(self.gen_latch)
+    }
 
     /// Read a PPU register (`addr` is $2000-$2007 mirrored) at frame dot `dots`.
     pub fn read(&mut self, addr: u16, dots: u32, cart: &Cartridge) -> u8 {
@@ -990,16 +1052,77 @@ impl Ppu {
     }
 }
 
-/// Apply colour emphasis `e` (1..=7) to an XRGB8888 colour.
-fn emph(rgb: u32, e: usize) -> u32 {
+// One 0xff byte per set bit, leftmost pixel in the least significant byte.
+static PLANE: [u64; 256] = {
+    let mut masks = [0; 256];
+    let mut i = 1;
+    while i < 256 {
+        masks[i] = (masks[i >> 1] >> 8) | (((i & 1) as u64 * 255) << 56);
+        i += 1;
+    }
+    masks
+};
+
+fn background_palettes(pal: &[u8; 32]) -> [[u64; 4]; 4] {
+    std::array::from_fn(|i| {
+        let mut colors = pal.as_chunks::<4>().0[i];
+        colors[0] |= BEHIND;
+        colors.map(|c| u64::from_le_bytes([c; 8]))
+    })
+}
+
+/// Two planar bytes select one of four colors independently in each byte lane.
+#[inline]
+fn tile_pixels(palettes: &[[u64; 4]; 4], attr: u8, lo: u32, hi: u32) -> u64 {
+    let [a, b, c, d] = palettes[usize::from(attr & 3)];
+    let l = PLANE[(lo & 255) as usize];
+    let h = PLANE[(hi & 255) as usize];
+    let low = (a & !l) | (b & l);
+    let high = (c & !l) | (d & l);
+    (low & !h) | (high & h)
+}
+
+// Two adjacent unemphasized pixels per load and store.
+static PAIRS: [[u32; 2]; 4096] = {
+    let mut pairs = [[0; 2]; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        pairs[i] = [PALETTE[i & 63], PALETTE[i >> 6]];
+        i += 1;
+    }
+    pairs
+};
+
+// Precompute the eight emphasis palettes, including identity at index 0.
+static COLORS: [[u32; 64]; 8] = {
+    let mut colors = [PALETTE; 8];
+    let mut e = 1;
+    while e < 8 {
+        let mut i = 0;
+        while i < 64 {
+            colors[e][i] = emph(PALETTE[i], e);
+            i += 1;
+        }
+        e += 1;
+    }
+    colors
+};
+
+const fn emph(rgb: u32, e: usize) -> u32 {
     let mut out = 0u32;
-    for c in 0..3 {
+    let mut c = 0;
+    while c < 3 {
         let (m, s) = EMPHASIS[e * 3 + c];
         let v = (rgb >> (16 - 8 * c)) & 255;
-        out |= (((v * m) >> s).min(255)) << (16 - 8 * c);
+        let scaled = (v * m) >> s;
+        out |= (if scaled > 255 { 255 } else { scaled }) << (16 - 8 * c);
+        c += 1;
     }
     out
 }
+
+#[cfg(test)]
+mod differential;
 
 #[cfg(test)]
 mod tests {
@@ -1008,7 +1131,7 @@ mod tests {
     use crate::rom::parse;
 
     /// NROM with CHR RAM, so the tests define their own pattern tables.
-    fn cart() -> Cartridge {
+    pub(super) fn cart() -> Cartridge {
         let mut v = vec![0u8; 16];
         v[..4].copy_from_slice(b"NES\x1a");
         v[4] = 1;

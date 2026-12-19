@@ -11,12 +11,18 @@
 pub trait Bus {
     /// Read a byte at `addr`; `ts` is the current CPU cycle timestamp.
     fn read(&mut self, addr: u16, ts: u64) -> u8;
+    /// Fetch consecutive operand bytes, with wrap at the end of the address space.
+    fn operand_word(&mut self, pc: u16, ts: u64) -> u16 {
+        u16::from_le_bytes([self.read(pc, ts), self.read(pc.wrapping_add(1), ts)])
+    }
     /// Write a byte at `addr`.
     fn write(&mut self, addr: u16, value: u8, ts: u64);
     /// Accumulate `cycles` since the last hook at timestamp `ts`. Returns the
     /// CPU cycles consumed by any DMC DMA fetch triggered inside the hook.
     fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32;
 }
+
+mod idle;
 
 use crate::snapshot::snapshot_record;
 
@@ -154,7 +160,16 @@ impl Cpu {
         self.pc = lo | (hi << 8);
     }
 
+    pub(crate) fn can_idle(&self) -> bool {
+        !self.jammed
+            && !self.reset_pending
+            && !self.nmi_pending
+            && !self.nmi_delayed
+            && (!self.irq_line || self.p & I != 0)
+    }
+
     /// Execute one instruction (or interrupt), returning cycles consumed.
+    #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
         let start = self.ts;
         if self.reset_pending {
@@ -193,16 +208,18 @@ impl Cpu {
         (self.ts - start) as u32
     }
 
+    #[inline(always)]
     fn fetch(&mut self, bus: &mut impl Bus) -> u8 {
         let v = bus.read(self.pc, self.ts);
         self.pc = self.pc.wrapping_add(1);
         v
     }
 
+    #[inline(always)]
     fn abs(&mut self, bus: &mut impl Bus) -> u16 {
-        let lo = self.fetch(bus) as u16;
-        let hi = self.fetch(bus) as u16;
-        lo | (hi << 8)
+        let word = bus.operand_word(self.pc, self.ts);
+        self.pc = self.pc.wrapping_add(2);
+        word
     }
 
     fn zp(&mut self, bus: &mut impl Bus) -> u16 {
@@ -338,6 +355,7 @@ impl Cpu {
         self.p |= x & (V | N);
     }
 
+    #[inline(always)]
     fn alu(&mut self, kind: u8, x: u8) {
         match kind {
             0 => {
@@ -360,6 +378,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn rmw_op(&mut self, kind: u8, x: u8) -> u8 {
         match kind {
             0 => {
@@ -418,7 +437,38 @@ impl Cpu {
         bus.write(addr, r, self.ts);
     }
 
+    #[inline(always)]
+    // Give the optimizer a constant addressing mode and operation in each
+    // arm of one jump table. Keep unofficial instructions on the shared path.
     fn exec(&mut self, op: u8, bus: &mut impl Bus) {
+        macro_rules! decode {
+            ($($opcode:literal),* $(,)?) => {
+                match op {
+                    $($opcode => self.exec_group($opcode, bus),)*
+                    _ => self.exec_group(op, bus),
+                }
+            };
+        }
+        decode!(
+            0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x0e, 0x10, 0x11,
+            0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x20, 0x21, 0x22, 0x24,
+            0x25, 0x26, 0x28, 0x29, 0x2a, 0x2c, 0x2d, 0x2e, 0x30, 0x31, 0x32, 0x34, 0x35, 0x36,
+            0x38, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x40, 0x41, 0x42, 0x44, 0x45, 0x46, 0x48, 0x49,
+            0x4a, 0x4c, 0x4d, 0x4e, 0x50, 0x51, 0x52, 0x54, 0x55, 0x56, 0x58, 0x59, 0x5a, 0x5c,
+            0x5d, 0x5e, 0x60, 0x61, 0x62, 0x64, 0x65, 0x66, 0x68, 0x69, 0x6a, 0x6c, 0x6d, 0x6e,
+            0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x78, 0x79, 0x7a, 0x7c, 0x7d, 0x7e, 0x80, 0x81,
+            0x82, 0x84, 0x85, 0x86, 0x88, 0x89, 0x8a, 0x8c, 0x8d, 0x8e, 0x90, 0x91, 0x92, 0x94,
+            0x95, 0x96, 0x98, 0x99, 0x9a, 0x9c, 0x9d, 0x9e, 0xa0, 0xa1, 0xa2, 0xa4, 0xa5, 0xa6,
+            0xa8, 0xa9, 0xaa, 0xac, 0xad, 0xae, 0xb0, 0xb1, 0xb2, 0xb4, 0xb5, 0xb6, 0xb8, 0xb9,
+            0xba, 0xbc, 0xbd, 0xbe, 0xc0, 0xc1, 0xc2, 0xc4, 0xc5, 0xc6, 0xc8, 0xc9, 0xca, 0xcc,
+            0xcd, 0xce, 0xd0, 0xd1, 0xd2, 0xd4, 0xd5, 0xd6, 0xd8, 0xd9, 0xda, 0xdc, 0xdd, 0xde,
+            0xe0, 0xe1, 0xe2, 0xe4, 0xe5, 0xe6, 0xe8, 0xe9, 0xea, 0xec, 0xed, 0xee, 0xf0, 0xf1,
+            0xf2, 0xf4, 0xf5, 0xf6, 0xf8, 0xf9, 0xfa, 0xfc, 0xfd, 0xfe,
+        );
+    }
+
+    #[inline(always)]
+    fn exec_group(&mut self, op: u8, bus: &mut impl Bus) {
         let aaa = op >> 5;
         let bbb = (op >> 2) & 7;
         match op & 3 {
@@ -509,6 +559,7 @@ impl Cpu {
 
 impl Cpu {
     /// Fetch an ALU operand by the `bbb` addressing field (read modes).
+    #[inline(always)]
     fn alu_operand(&mut self, bbb: u8, bus: &mut impl Bus) -> u8 {
         let addr = match bbb {
             0 => self.ix(bus),
@@ -525,6 +576,7 @@ impl Cpu {
 
     /// Effective address for RMW / store modes (`bbb` odd). `y` selects the
     /// Y-indexed variant used by STX/LDX.
+    #[inline(always)]
     fn rmw_addr(&mut self, bbb: u8, bus: &mut impl Bus, y: bool) -> u16 {
         match bbb {
             0 => self.ix(bus),
@@ -544,6 +596,7 @@ impl Cpu {
     }
 
     /// cc=01: ORA/AND/EOR/ADC/STA/LDA/CMP/SBC.
+    #[inline(always)]
     fn cc_alu(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         if aaa == 4 {
             if bbb == 2 {
@@ -571,6 +624,7 @@ impl Cpu {
     }
 
     /// cc=10 shift group: ASL/ROL/LSR/ROR (aaa 0..3).
+    #[inline(always)]
     fn cc_shift(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         match bbb {
             2 => {
@@ -587,6 +641,7 @@ impl Cpu {
     }
 
     /// cc=10 DEC/INC and their implied DEX/NOP (aaa 6,7).
+    #[inline(always)]
     fn cc_decinc(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         let kind = if aaa == 7 { 4 } else { 5 };
         match bbb {
@@ -609,6 +664,7 @@ impl Cpu {
     }
 
     /// cc=10 STX/LDX and register transfers (aaa 4,5).
+    #[inline(always)]
     fn cc_xy(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         if aaa == 4 {
             match bbb {
@@ -660,6 +716,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn cc_rmw(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         match aaa {
             0..=3 => self.cc_shift(aaa, bbb, bus),
@@ -668,6 +725,7 @@ impl Cpu {
         }
     }
     /// cc=00 immediate / stack / jump group (bbb=0).
+    #[inline(always)]
     fn ctrl_b0(&mut self, aaa: u8, bus: &mut impl Bus) {
         match aaa {
             0 => {
@@ -723,6 +781,7 @@ impl Cpu {
     }
 
     /// cc=00 zero-page group (bbb=1 or 5).
+    #[inline(always)]
     fn ctrl_zp(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         let addr = if bbb == 5 {
             self.zpi(bus, self.x)
@@ -754,6 +813,7 @@ impl Cpu {
     }
 
     /// cc=00 absolute group (bbb=3 or 7).
+    #[inline(always)]
     fn ctrl_abs(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         if bbb == 7 {
             let addr = if aaa == 4 {
@@ -822,6 +882,7 @@ impl Cpu {
     }
 
     /// cc=00 implied register / flag ops (bbb=2 or 6).
+    #[inline(always)]
     fn ctrl_impl(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         if bbb == 2 {
             match aaa {
@@ -866,6 +927,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn cc_ctrl(&mut self, aaa: u8, bbb: u8, bus: &mut impl Bus) {
         match bbb {
             0 => self.ctrl_b0(aaa, bus),

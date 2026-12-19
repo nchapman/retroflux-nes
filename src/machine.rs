@@ -216,6 +216,7 @@ impl Machine {
         let mut decoded = self.clone();
         Pack::get(&mut decoded, &mut r)?;
         r.finish()?;
+        decoded.ppu.rgb_valid = false;
         *self = decoded;
         Ok(())
     }
@@ -242,11 +243,13 @@ impl Machine {
         &self.ppu.frame
     }
 
+    #[cfg(test)]
     /// Dots the CPU has covered within the current frame at timestamp `ts`.
     fn dots(&self, ts: u64) -> u32 {
         (ts * 3).saturating_sub(self.total_dots) as u32
     }
 
+    #[cfg(test)]
     fn advance_ppu(&mut self, ts: u64) {
         if self.ppu.advance(self.dots(ts), &mut self.cart) {
             self.frame_done = true;
@@ -255,21 +258,14 @@ impl Machine {
 
     /// Run one frame, producing video and audio.
     pub fn run_frame(&mut self) {
-        self.frame_done = false;
+        self.run::<true>();
+    }
+
+    fn run<const FAST: bool>(&mut self) {
         let frame_dots = FRAME_DOTS - u64::from(self.ppu.kook);
-        let mut guard = 0;
-        while !self.frame_done {
-            self.cpu.nmi_pending |= self.ppu.nmi_edge;
-            self.ppu.nmi_edge = false;
-            self.cpu.nmi_delayed |= self.ppu.nmi_delayed;
-            self.ppu.nmi_delayed = false;
-            self.cpu.irq_line = self.apu.irq() | self.cart.irq_level();
-            self.step_cpu();
-            guard += 1;
-            if guard > 200_000 {
-                break;
-            }
-        }
+        let mut cpu = std::mem::take(&mut self.cpu);
+        self.frame_done = self.bus().execute::<FAST>(&mut cpu);
+        self.cpu = cpu;
         // The reference rebases the CPU timestamp to zero right after each frame's
         // flush, so the audio sees the cycles run since the previous frame's end.
         let ran = (self.cpu.ts - self.frame_end_ts) as u32;
@@ -281,30 +277,6 @@ impl Machine {
         self.frame_end_ts = self.cpu.ts;
         self.samples = std::mem::take(&mut self.apu.samples);
         self.total_dots += frame_dots + u64::from(dma) * 3;
-    }
-
-    fn step_cpu(&mut self) {
-        // Inline (not `bus()`) so the CPU stays borrowable alongside the devices.
-        let mut bus = BusView {
-            ram: &mut self.ram,
-            ppu: &mut self.ppu,
-            apu: &mut self.apu,
-            cart: &mut self.cart,
-            ports: &mut self.ports,
-            open_bus: &mut self.open_bus,
-            pad: &self.pad,
-            oam_dma: &mut self.oam_dma,
-            apu_dma: &mut self.apu_dma,
-            total_dots: self.total_dots,
-            frame_end_ts: self.frame_end_ts,
-        };
-        self.cpu.step(&mut bus);
-        let dma = std::mem::take(&mut self.apu_dma);
-        self.cpu.ts += u64::from(dma);
-        if let Some(page) = self.oam_dma.take() {
-            self.run_oam_dma(page);
-        }
-        self.advance_ppu(self.cpu.ts);
     }
 
     /// Borrowed bus view over every device the CPU can reach, for callers
@@ -322,20 +294,8 @@ impl Machine {
             apu_dma: &mut self.apu_dma,
             total_dots: self.total_dots,
             frame_end_ts: self.frame_end_ts,
+            poll_devices: true,
         }
-    }
-
-    /// OAM DMA: 256 alternating read/write cycles through `$2004`.
-    fn run_oam_dma(&mut self, page: u8) {
-        let base = (page as u16) << 8;
-        let start = self.cpu.ts;
-        let mut bus = self.bus();
-        for i in 0..256u16 {
-            let ts = start + 1 + u64::from(i) * 2;
-            let v = bus.read(base.wrapping_add(i), ts);
-            bus.write(0x2004, v, ts + 1);
-        }
-        self.cpu.ts = start + 512;
     }
 }
 
@@ -374,18 +334,90 @@ struct BusView<'a> {
     apu_dma: &'a mut u32,
     total_dots: u64,
     frame_end_ts: u64,
+    // Only I/O and device events can change the external interrupt lines.
+    poll_devices: bool,
 }
 
 impl BusView<'_> {
+    // The CPU timestamps all register accesses directly. Between PPU events
+    // no other observer needs the intermediate dot counter.
+    fn execute<const FAST: bool>(&mut self, cpu: &mut Cpu) -> bool {
+        let mut event = self.ppu.deadline();
+        let mut next = (self.total_dots + u64::from(event)).div_ceil(3);
+        for _ in 0..200_000 {
+            if !FAST || self.poll_devices {
+                cpu.nmi_pending |= std::mem::take(&mut self.ppu.nmi_edge);
+                cpu.nmi_delayed |= std::mem::take(&mut self.ppu.nmi_delayed);
+                cpu.irq_line = self.apu.irq() | self.cart.irq_level();
+                // A saved pending DMA still belongs to the first boundary.
+                self.poll_devices = self.oam_dma.is_some() || *self.apu_dma != 0;
+            }
+            let pc = cpu.pc;
+            cpu.step(self);
+            if !FAST || self.poll_devices {
+                cpu.ts += u64::from(std::mem::take(self.apu_dma));
+                if let Some(page) = self.oam_dma.take() {
+                    self.run_oam_dma(page, cpu.ts);
+                    cpu.ts += 512;
+                }
+            }
+            if FAST && pc.wrapping_sub(cpu.pc) <= 5 && cpu.ts < next {
+                self.idle(cpu, next);
+            }
+            if !FAST || cpu.ts >= next {
+                let Some(upcoming) = self.ppu.advance_from(event, self.dots(cpu.ts), self.cart)
+                else {
+                    return true;
+                };
+                self.poll_devices = true;
+                event = upcoming;
+                next = (self.total_dots + u64::from(event)).div_ceil(3);
+            }
+        }
+        false
+    }
+
+    fn idle(&mut self, cpu: &mut Cpu, next: u64) {
+        if !cpu.can_idle()
+            || self.ppu.nmi_delayed
+            || (self.apu.irq() | self.cart.irq_level()) != cpu.irq_line
+        {
+            return;
+        }
+        let code = self.cart.code_window(cpu.pc);
+        let status = match *code {
+            [0xad | 0x2c, 2, 0x20, ..] => self.ppu.stable_status(self.cart),
+            _ => None,
+        };
+        let wake = if status.is_some() || matches!(self.cart.mapper(), 4 | 5) {
+            next
+        } else {
+            (self.total_dots + u64::from(self.ppu.idle_deadline())).div_ceil(3)
+        };
+        let hook = cpu.hook_ts;
+        let deadline = wake.min(hook + u64::from(self.apu.until_hook()));
+        if cpu.skip_idle(code, self.ram, self.open_bus, deadline, status) {
+            self.sound_tick((cpu.hook_ts - hook) as u32, cpu.hook_ts);
+        }
+    }
+
+    /// OAM DMA: 256 alternating read/write cycles through $2004.
+    fn run_oam_dma(&mut self, page: u8, start: u64) {
+        let base = (page as u16) << 8;
+        for i in 0..256u16 {
+            let ts = start + 1 + u64::from(i) * 2;
+            let v = self.read(base.wrapping_add(i), ts);
+            self.write(0x2004, v, ts + 1);
+        }
+    }
+
     fn dots(&self, ts: u64) -> u32 {
         (ts * 3).saturating_sub(self.total_dots) as u32
     }
-}
-
-impl Bus for BusView<'_> {
-    fn read(&mut self, addr: u16, ts: u64) -> u8 {
-        let v = match addr {
-            0x0000..=0x1fff => self.ram[(addr & 0x7ff) as usize],
+    #[inline(never)]
+    fn read_device(&mut self, addr: u16, ts: u64) -> u8 {
+        self.poll_devices = true;
+        match addr {
             0x2000..=0x3fff => self.ppu.read(addr, self.dots(ts), self.cart),
             0x4016 | 0x4017 => {
                 let port = (addr & 1) as usize;
@@ -396,14 +428,66 @@ impl Bus for BusView<'_> {
             0x4020..=0x5fff => self.cart.register_read(addr).unwrap_or(*self.open_bus),
             _ if self.cart.cpu_mapped(addr) => self.cart.cpu_read(addr),
             _ => *self.open_bus,
+        }
+    }
+}
+
+impl Bus for BusView<'_> {
+    #[inline(always)]
+    fn read(&mut self, addr: u16, ts: u64) -> u8 {
+        let v = if addr >= 0x8000 {
+            self.cart
+                .read_prg(addr)
+                .unwrap_or_else(|| self.read_device(addr, ts))
+        } else if addr < 0x2000 {
+            self.ram[(addr & 0x7ff) as usize]
+        } else {
+            self.read_device(addr, ts)
         };
         *self.open_bus = v;
         v
     }
 
+    #[inline(always)]
+    fn operand_word(&mut self, pc: u16, ts: u64) -> u16 {
+        if let [lo, hi, ..] = *self.cart.code_window(pc) {
+            *self.open_bus = hi;
+            u16::from_le_bytes([lo, hi])
+        } else {
+            self.read_word_slow(pc, ts)
+        }
+    }
+
+    #[inline(always)]
     fn write(&mut self, addr: u16, value: u8, ts: u64) {
+        if addr < 0x2000 {
+            self.ram[(addr & 0x7ff) as usize] = value;
+        } else {
+            self.write_device(addr, value, ts);
+        }
+    }
+
+    fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
+        let per_ts = (ts - self.frame_end_ts) as u32;
+        if cycles >= self.apu.until_hook() {
+            self.poll_devices = true;
+        }
+        let cart = &self.cart;
+        self.apu
+            .sound_tick(cycles, per_ts, &mut |a| cart.cpu_read(a))
+    }
+}
+
+impl BusView<'_> {
+    #[inline(never)]
+    fn read_word_slow(&mut self, pc: u16, ts: u64) -> u16 {
+        u16::from_le_bytes([self.read(pc, ts), self.read(pc.wrapping_add(1), ts)])
+    }
+
+    #[inline(never)]
+    fn write_device(&mut self, addr: u16, value: u8, ts: u64) {
+        self.poll_devices = true;
         match addr {
-            0x0000..=0x1fff => self.ram[(addr & 0x7ff) as usize] = value,
             0x2000..=0x3fff => self.ppu.write(addr, value, self.dots(ts), self.cart),
             0x4014 => *self.oam_dma = Some(value),
             0x4016 => self.ports.write(value),
@@ -426,13 +510,6 @@ impl Bus for BusView<'_> {
                 self.cart.cpu_write(addr, value, ts);
             }
         }
-    }
-
-    fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
-        let per_ts = (ts - self.frame_end_ts) as u32;
-        let cart = &self.cart;
-        self.apu
-            .sound_tick(cycles, per_ts, &mut |a| cart.cpu_read(a))
     }
 }
 
@@ -849,6 +926,97 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_execution_matches_single_steps_across_dma_nmi_irq_and_reset() {
+        let mut rom = cnrom_rom();
+        let code = [
+            0xa9, 0x80, 0x8d, 0, 0x20, // enable vblank NMI
+            0xa9, 0x18, 0x8d, 1, 0x20, // render both layers
+            0xa9, 0x4f, 0x8d, 0x10, 0x40, // looping DMC, shortest period
+            0xa9, 1, 0x8d, 0x13, 0x40, // 17 bytes
+            0xa9, 0x10, 0x8d, 0x15, 0x40, 0xa5, 0x10, 0xd0,
+            0xfc, // poll RAM while the DMC fetches
+            0x4c, 0x1d, 0x80, // then wait on a self jump
+            0xa9, 2, 0x8d, 0x14, 0x40, // NMI: OAM DMA
+            0xe6, 0x10, 0x40, // INC $10; RTI
+        ];
+        rom.prg[..code.len()].copy_from_slice(&code);
+        rom.prg[0x7ffa..].copy_from_slice(&[0x20, 0x80, 0, 0x80, 0x20, 0x80]);
+        for image in [rom, mmc3_irq_rom(0x08), mmc5_irq_rom(0x80)] {
+            let mut fast = Machine::new(&image).unwrap();
+            let mut slow = fast.clone();
+            for frame in 0..12 {
+                if frame == 7 {
+                    fast.reset();
+                    slow.reset();
+                }
+                fast.run_frame();
+                slow.run::<false>();
+                let a = fast.snapshot();
+                let b = slow.snapshot();
+                assert_eq!(
+                    a.iter().zip(b).position(|(x, y)| *x != y),
+                    None,
+                    "mapper {} frame {frame}: first differing state byte",
+                    image.mapper
+                );
+                assert_eq!(fast.ppu_frame(), slow.ppu_frame());
+                assert_eq!(format!("{:?}", fast.samples), format!("{:?}", slow.samples));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_dma_runs_after_the_first_step_even_without_device_io() {
+        let mut rom = cnrom_rom();
+        rom.prg[..5].copy_from_slice(&[0xe6, 0x10, 0x4c, 2, 0x80]);
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        let mut fast = Machine::new(&rom).unwrap();
+        // The pending transfer must see RAM before INC runs after reset.
+        fast.bus().write(0x4014, 0, 0);
+        fast.apu_dma = 4;
+        let mut slow = fast.clone();
+        fast.run_frame();
+        slow.run::<false>();
+        assert!(fast.snapshot() == slow.snapshot());
+    }
+
+    #[test]
+    fn status_polling_matches_latch_and_vblank_side_effects() {
+        for poll in [
+            &[0x2c, 2, 0x20, 0x10, 0xfb][..],         // BIT; BPL
+            &[0xad, 2, 0x20, 0x10, 0xfb],             // LDA; BPL
+            &[0xad, 2, 0x20, 0x29, 0x80, 0xf0, 0xf9], // LDA; AND; BEQ
+        ] {
+            let mut rom = cnrom_rom();
+            rom.prg[..poll.len()].copy_from_slice(poll);
+            rom.prg[poll.len()..][..5].copy_from_slice(&[0xe6, 0x10, 0x4c, 0, 0x80]);
+            rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+            let mut fast = Machine::new(&rom).unwrap();
+            fast.bus().write(0x2005, 0x1b, 0);
+            let mut slow = fast.clone();
+            for _ in 0..6 {
+                fast.run_frame();
+                slow.run::<false>();
+                assert!(fast.snapshot() == slow.snapshot());
+            }
+            assert_eq!(fast.ram[0x10], 3); // $ff + four live vblanks
+        }
+    }
+
+    #[test]
+    fn operand_words_follow_bank_boundaries_and_drive_the_bus_in_order() {
+        let mut rom = cnrom_rom();
+        rom.prg[0x1ffe..=0x2000].copy_from_slice(&[1, 2, 3]);
+        rom.prg[0x7fff] = 4;
+        let mut machine = Machine::new(&rom).unwrap();
+        let mut bus = machine.bus();
+        for (pc, word) in [(0x9ffe, 0x0201), (0x9fff, 0x0302), (0xffff, 0xff04)] {
+            assert_eq!(bus.operand_word(pc, 0), word);
+            assert_eq!(bus.read(0x4018, 0), (word >> 8) as u8);
+        }
+    }
+
+    #[test]
     fn snapshot_restores_every_byte_of_state_and_the_machine_continues_identically() {
         let roms = [
             cnrom_rom(),
@@ -869,6 +1037,7 @@ mod tests {
             assert_eq!(fresh.snapshot(), snap, "restoring reproduces the record");
             let mut original = m.clone();
             original.ppu.frame = fresh.ppu.frame.clone();
+            original.ppu.rgb_valid = false;
             original.samples = fresh.samples.clone();
             assert_eq!(
                 format!("{original:?}"),

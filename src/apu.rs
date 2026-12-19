@@ -870,6 +870,11 @@ impl Apu {
         0
     }
 
+    /// Cycles from the last instruction hook to the next sound event.
+    pub(crate) fn until_hook(&self) -> u32 {
+        self.next_hook.saturating_sub(self.acc)
+    }
+
     /// Sound hook at a CPU instruction boundary. `ts` is the per-frame CPU
     /// timestamp; `prg` reads cartridge PRG for DMC DMA. Returns DMA cycles.
     pub fn sound_tick(&mut self, cycles: u32, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {

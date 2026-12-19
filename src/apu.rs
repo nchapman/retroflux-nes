@@ -96,6 +96,28 @@ pub struct Apu {
     dmc_irq: bool,
     /// Samples produced by the most recent frame.
     pub samples: Vec<StereoSample>,
+    /// MMC5 expansion sound, which the frame's output also mixes in.
+    mmc5: Mmc5Sound,
+}
+
+/// MMC5 expansion sound: two pulse channels without sweep, envelope decay or
+/// length counter, and a PCM DAC. Each channel is flushed to the output up to
+/// the sample it was last brought current to.
+#[derive(Clone, Debug, Default)]
+struct Mmc5Sound {
+    /// Pulse timer periods (11 bits), control registers (duty in bits 6-7,
+    /// volume in bits 0-3) and which pulses are running.
+    wl: [u16; 2],
+    env: [u8; 2],
+    running: u8,
+    /// PCM data (`$5011`) and control (`$5010`; bit 6 silences the DAC).
+    raw: u8,
+    rawcontrol: u8,
+    /// Duty step and timer accumulator per pulse.
+    dcount: [i32; 2],
+    vcount: [i64; 2],
+    /// Output position each channel (pulse 0, pulse 1, PCM) was flushed to.
+    bc: [u32; 3],
 }
 
 impl Default for Apu {
@@ -163,9 +185,19 @@ impl Apu {
             frame_irq: false,
             dmc_irq: false,
             samples: Vec::new(),
+            mmc5: Mmc5Sound::default(),
         };
         apu.schedule();
         apu
+    }
+
+    /// Reset the sound registers to their power-on state, keeping the
+    /// cartridge's expansion sound as the reference's sound reset does.
+    pub fn reset(&mut self) {
+        *self = Self {
+            mmc5: std::mem::take(&mut self.mmc5),
+            ..Self::power()
+        };
     }
 
     fn add_run(&mut self, start: u32, n: u32, value: i64) {
@@ -244,6 +276,89 @@ impl Apu {
                     totalout = mix(self.duty[0], self.duty[1]);
                 }
             }
+        }
+    }
+
+    /// Bring MMC5 pulse `p` up to per-frame timestamp `ts`: its duty step
+    /// gates its volume into the output until the next register write or
+    /// frame end, and the timer only advances while it runs.
+    fn flush_mmc5(&mut self, p: usize, ts: u32) {
+        let end = ((ts as u64) << 16) / SOUNDTSINC;
+        let start = u64::from(self.mmc5.bc[p]);
+        if end <= start {
+            return;
+        }
+        self.mmc5.bc[p] = end as u32;
+        let m = &mut self.mmc5;
+        let period = i64::from(m.wl[p]) + 1;
+        let amp = i64::from(m.env[p] & 0xf) << 4;
+        let rthresh = RECT_DUTIES[(m.env[p] >> 6) as usize] as i32;
+        if period < 8 || m.running >> p & 1 == 0 {
+            return;
+        }
+        let period = period << 18;
+        let mut dc = m.dcount[p];
+        let mut vc = m.vcount[p];
+        for v in start..end {
+            if dc < rthresh
+                && let Some(w) = self.wave.get_mut((v >> 4) as usize)
+            {
+                *w += amp;
+            }
+            vc -= NESINCSIZE;
+            while vc <= 0 {
+                vc += period;
+                dc = (dc + 1) & 7;
+            }
+        }
+        m.dcount[p] = dc;
+        m.vcount[p] = vc;
+    }
+
+    /// Bring the MMC5 PCM DAC up to per-frame timestamp `ts`: it adds its
+    /// level to the output while the data register is non-zero and bit 6 of
+    /// the control register is clear.
+    fn flush_pcm(&mut self, ts: u32) {
+        let end = ((ts as u64) << 16) / SOUNDTSINC;
+        let start = u64::from(self.mmc5.bc[2]);
+        if end <= start {
+            return;
+        }
+        self.mmc5.bc[2] = end as u32;
+        let raw = self.mmc5.raw;
+        if self.mmc5.rawcontrol & 0x40 == 0 && raw != 0 {
+            self.add_run(start as u32, (end - start) as u32, i64::from(raw) << 1);
+        }
+    }
+
+    /// An MMC5 sound register write (`reg` is `$5000-$5015` as `$00-$15`) at
+    /// per-frame timestamp `ts`. The channels play up to the write first,
+    /// except across the high period registers, which the reference flushes
+    /// after.
+    pub fn mmc5_write(&mut self, reg: u8, val: u8, ts: u32) {
+        let ts = ts + self.offs;
+        let p = usize::from(reg >> 2) & 1;
+        match reg {
+            0x10 | 0x11 => self.flush_pcm(ts),
+            0x00 | 0x02 | 0x04 | 0x06 => self.flush_mmc5(p, ts),
+            0x15 => {
+                self.flush_mmc5(0, ts);
+                self.flush_mmc5(1, ts);
+            }
+            _ => {}
+        }
+        let m = &mut self.mmc5;
+        match reg {
+            0x10 => m.rawcontrol = val,
+            0x11 => m.raw = val,
+            0x00 | 0x04 => m.env[p] = val,
+            0x02 | 0x06 => m.wl[p] = m.wl[p] & 0x700 | u16::from(val),
+            0x03 | 0x07 => {
+                m.wl[p] = m.wl[p] & 0xff | (u16::from(val) & 7) << 8;
+                m.running |= 1 << p;
+            }
+            0x15 => m.running &= val,
+            _ => {}
         }
     }
 
@@ -727,6 +842,9 @@ impl Apu {
         let ts = fc + dma + self.offs;
         self.flush_squares(ts);
         self.flush_tnd(ts);
+        self.flush_mmc5(0, ts);
+        self.flush_mmc5(1, ts);
+        self.flush_pcm(ts);
         let end = ((ts as u64) << 16) / SOUNDTSINC;
         let nslots = (end >> 4) as usize;
         self.samples = self.emit(nslots);
@@ -737,6 +855,7 @@ impl Apu {
         self.wave[nslots] = 0;
         self.sq_chbc = rem;
         self.tnd_chbc = rem;
+        self.mmc5.bc = [rem; 3];
         self.offs = ((SOUNDTSINC * rem as u64) >> 16) as u32;
         dma
     }
@@ -975,5 +1094,108 @@ mod tests {
         assert!(a[..403].iter().any(|&s| s != 0), "the triangle sounds");
         assert!(a[..403] == b[..403], "shared history before the write");
         assert_eq!(a, b);
+    }
+
+    /// Output slot of the per-frame buffer covering CPU cycle `ts`.
+    fn slot(ts: u32) -> usize {
+        (((u64::from(ts) << 16) / SOUNDTSINC) >> 4) as usize
+    }
+
+    #[test]
+    fn mmc5_pulses_play_a_fixed_volume_from_the_period_load_until_disabled() {
+        // $5000 holds the duty and volume, $5002/$5003 the period, and the
+        // period load starts the channel. `off_at` writes $5015 = 0.
+        let run = |env: u8, off_at: Option<u32>| {
+            let mut apu = Apu::power();
+            let mut late = vec![0i64; 0];
+            let s = clock_frame(&mut apu, 29_780, |apu, ts| match ts {
+                100 => apu.mmc5_write(0x00, env, ts),
+                200 => apu.mmc5_write(0x02, 0x07, ts),
+                300 => apu.mmc5_write(0x03, 0x00, ts),
+                ts if Some(ts) == off_at => apu.mmc5_write(0x15, 0x00, ts),
+                3000 => {
+                    apu.flush_mmc5(0, ts);
+                    late = apu.wave[slot(1500)..slot(3000)].to_vec();
+                }
+                _ => {}
+            });
+            (s, late)
+        };
+        let (on, late_on) = run(0x8f, None);
+        // The period load does not flush, so the channel is heard from the
+        // previous flush (the $5002 write) on, as in the reference.
+        assert_eq!(first_sound(&on), Some(slot(200)));
+        // 16 units per slot at the volume bits (15 << 4): a 50% duty over
+        // the 40 slots, within a step of the transition.
+        let unit = i64::from(15u8 << 4);
+        assert_eq!(late_on.len(), 40);
+        assert!(
+            late_on
+                .iter()
+                .all(|&w| w % unit == 0 && (0..=16 * unit).contains(&w))
+        );
+        let sum: i64 = late_on.iter().sum();
+        assert!(
+            ((20 - 7) * 16 * unit..=(20 + 7) * 16 * unit).contains(&sum),
+            "{sum}"
+        );
+        let (decay, _) = run(0x9f, None);
+        assert_eq!(on, decay, "bit 4 does not select a decaying envelope");
+        let (off, late_off) = run(0x8f, Some(1000));
+        assert_eq!(
+            &off[..slot(1000)],
+            &on[..slot(1000)],
+            "the same until $5015"
+        );
+        assert!(
+            late_off.iter().all(|&w| w == 0),
+            "$5015 = 0 stops the channel"
+        );
+        // A period below 8 never sounds.
+        let mut apu = Apu::power();
+        let s = clock_frame(&mut apu, 29_780, |apu, ts| match ts {
+            100 => apu.mmc5_write(0x04, 0x8f, ts),
+            200 => apu.mmc5_write(0x06, 0x03, ts),
+            300 => apu.mmc5_write(0x07, 0x00, ts),
+            _ => {}
+        });
+        assert_eq!(first_sound(&s), None);
+    }
+
+    #[test]
+    fn mmc5_pcm_adds_its_level_unless_bit_6_of_5010_is_set() {
+        let run = |control: u8, data: u8| {
+            let mut apu = Apu::power();
+            let mut level = 0i64;
+            clock_frame(&mut apu, 29_780, |apu, ts| match ts {
+                100 => apu.mmc5_write(0x10, control, ts),
+                200 => apu.mmc5_write(0x11, data, ts),
+                500 => {
+                    apu.flush_pcm(ts);
+                    level = apu.wave[slot(300)];
+                }
+                _ => {}
+            });
+            level
+        };
+        assert_eq!(run(0x00, 0x40), i64::from(0x40u8 << 1) * 16);
+        assert_eq!(run(0x40, 0x40), 0, "bit 6 silences the DAC");
+        assert_eq!(run(0x00, 0x00), 0, "as does zero data");
+    }
+
+    #[test]
+    fn apu_reset_keeps_the_cartridge_sound() {
+        let mut apu = Apu::power();
+        write(&mut apu, 0x4000, 0x8f);
+        apu.mmc5_write(0x00, 0x8f, 100);
+        apu.mmc5_write(0x02, 0x07, 100);
+        apu.mmc5_write(0x03, 0x00, 100);
+        apu.mmc5_write(0x11, 0x40, 100);
+        apu.reset();
+        assert_eq!(apu.psg[0], 0, "the ordinary registers reset");
+        assert_eq!(apu.mmc5.env, [0x8f, 0]);
+        assert_eq!(apu.mmc5.wl, [7, 0]);
+        assert_eq!(apu.mmc5.running, 1, "the channel keeps running");
+        assert_eq!(apu.mmc5.raw, 0x40);
     }
 }

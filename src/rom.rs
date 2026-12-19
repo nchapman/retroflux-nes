@@ -35,6 +35,9 @@ pub struct Rom {
     pub battery: bool,
     /// PRG RAM size in bytes (always at least 8 KiB for a working board).
     pub prg_ram: usize,
+    /// Battery-backed PRG RAM size a NES 2.0 header declares on top of
+    /// `prg_ram`, in bytes; zero for plain iNES.
+    pub prg_ram_save: usize,
     /// CHR RAM size in bytes when no CHR ROM is present.
     pub chr_ram: usize,
     /// Whether the header used the NES 2.0 signature.
@@ -94,7 +97,7 @@ pub fn parse(bytes: &[u8]) -> Result<Rom, RomError> {
     let (prg_size, chr_size) = rom_sizes(header, nes2)?;
     let mirroring = header_mirroring(header);
     let battery = header[6] & 0x02 != 0;
-    let (prg_ram, chr_ram) = ram_sizes(header, nes2, chr_size);
+    let (prg_ram, prg_ram_save, chr_ram) = ram_sizes(header, nes2, chr_size);
 
     let mut offset = 16;
     if header[6] & 0x04 != 0 {
@@ -115,6 +118,7 @@ pub fn parse(bytes: &[u8]) -> Result<Rom, RomError> {
         mirroring,
         battery,
         prg_ram,
+        prg_ram_save,
         chr_ram,
         nes2,
     })
@@ -157,13 +161,16 @@ fn header_mirroring(header: &[u8]) -> Mirroring {
     }
 }
 
-fn ram_sizes(header: &[u8], nes2: bool, chr_size: usize) -> (usize, usize) {
-    let prg_ram = if nes2 {
+fn ram_sizes(header: &[u8], nes2: bool, chr_size: usize) -> (usize, usize, usize) {
+    let (prg_ram, prg_ram_save) = if nes2 {
         let shift = header[10] & 0x0f;
-        if shift == 0 { 0 } else { 64 << shift }
+        let save_shift = header[10] >> 4;
+        (
+            if shift == 0 { 0 } else { 64 << shift },
+            if save_shift == 0 { 0 } else { 64 << save_shift },
+        )
     } else {
-        let units = header[8].max(1) as usize;
-        units * 8 * 1024
+        (header[8].max(1) as usize * 8 * 1024, 0)
     };
     let chr_ram = if chr_size == 0 {
         if nes2 {
@@ -175,7 +182,7 @@ fn ram_sizes(header: &[u8], nes2: bool, chr_size: usize) -> (usize, usize) {
     } else {
         0
     };
-    (prg_ram, chr_ram)
+    (prg_ram, prg_ram_save, chr_ram)
 }
 
 #[cfg(test)]

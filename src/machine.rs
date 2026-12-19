@@ -107,7 +107,7 @@ impl Machine {
     /// Soft reset between frames: register files restart, memory contents persist.
     pub fn reset(&mut self) {
         self.cpu.reset();
-        self.apu = Apu::power();
+        self.apu.reset();
         self.ppu.reset();
         self.cart.reset();
         self.oam_dma = None;
@@ -277,6 +277,7 @@ impl Bus for BusView<'_> {
             }
             0x4015 => self.apu.status(),
             0x4000..=0x4017 => *self.open_bus,
+            0x4020..=0x5fff => self.cart.register_read(addr).unwrap_or(*self.open_bus),
             _ if self.cart.cpu_mapped(addr) => self.cart.cpu_read(addr),
             _ => *self.open_bus,
         };
@@ -296,6 +297,10 @@ impl Bus for BusView<'_> {
                     .apu
                     .write(addr, value, per_ts, &mut |a| self.cart.cpu_read(a));
                 *self.apu_dma += dma;
+            }
+            0x5000..=0x5015 if self.cart.mapper() == 5 => {
+                let per_ts = (ts - self.frame_end_ts) as u32;
+                self.apu.mmc5_write((addr & 0x1f) as u8, value, per_ts);
             }
             _ => {
                 if self.cart.write_catches_up(addr, value, ts) {
@@ -620,5 +625,99 @@ mod tests {
         }
         assert_eq!(ports.read(0, 0, 0x40), 0x41);
         assert_eq!(ports.read(0, 0, 0x40), 0x41);
+    }
+
+    /// MMC5 image with CHR ROM (mapper 5, vertical mirroring).
+    fn mmc5_rom() -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 8;
+        v[5] = 16;
+        v[6] = 0x50;
+        v.resize(16 + 16 * 8 * 1024 + 16 * 8 * 1024, 0);
+        parse(&v).unwrap()
+    }
+
+    /// MMC5 image whose fixed last bank holds a program that arms the scanline
+    /// IRQ for line 2 with `$5204` = `enable`, turns rendering on with NMI off,
+    /// then idles with interrupts enabled; the IRQ handler counts into `$00`
+    /// and acknowledges through `$5204`.
+    fn mmc5_irq_rom(enable: u8) -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 8;
+        v[5] = 16;
+        v[6] = 0x50;
+        v.resize(16 + 16 * 8 * 1024 + 16 * 8 * 1024, 0);
+        let last = 16 + 16 * 8 * 1024 - 0x2000;
+        let code = [
+            0x78, 0xd8, 0xa2, 0x40, 0x8e, 0x17, 0x40, // SEI CLD LDX #$40 STX $4017
+            0xa9, 0x00, 0x85, 0x00, // LDA #0 STA $00
+            0xa9, 0x02, 0x8d, 0x03, 0x52, // LDA #2 STA $5203
+            0xa9, enable, 0x8d, 0x04, 0x52, // LDA #enable STA $5204
+            0xa9, 0x00, 0x8d, 0x00, 0x20, // LDA #0 STA $2000
+            0xa9, 0x18, 0x8d, 0x01, 0x20, // LDA #$18 STA $2001
+            0x58, // CLI
+            0x4c, 0x20, 0xe0, // loop: JMP loop
+            0xe6, 0x00, 0xad, 0x04, 0x52, 0x40, // irq: INC $00 LDA $5204 RTI
+            0x40, // nmi: RTI
+        ];
+        v[last..last + code.len()].copy_from_slice(&code);
+        v[last + 0x1ffa..last + 0x1ffc].copy_from_slice(&[0x29, 0xe0]);
+        v[last + 0x1ffc..last + 0x1ffe].copy_from_slice(&[0x00, 0xe0]);
+        v[last + 0x1ffe..last + 0x2000].copy_from_slice(&[0x23, 0xe0]);
+        parse(&v).unwrap()
+    }
+
+    #[test]
+    fn mmc5_scanline_irq_fires_at_the_start_of_the_line_after_the_target() {
+        let mut m = Machine::new(&mmc5_rom()).unwrap();
+        while m.ppu.advance(u32::MAX, &mut m.cart) && m.ppu.ppudead != 0 {}
+        m.bus().write(0x5203, 2, 0);
+        m.bus().write(0x5204, 0x80, 0);
+        m.bus().write(0x2001, 0x18, 0);
+        // Visible line 0 starts at dot 7502; the hook at the start of line 2
+        // is at 7502 + 2 * 341 = 8184.
+        m.advance_ppu(8183 / 3);
+        assert!(!m.cart.irq_level(), "three dots short");
+        m.advance_ppu(8184 / 3);
+        assert!(m.cart.irq_level(), "the start of line 2 raises it");
+        // Reading $5204 acknowledges and reports the line.
+        assert_eq!(m.bus().read(0x5204, 8184 / 3), 0xc0);
+        assert!(!m.cart.irq_level());
+        m.advance_ppu((7502 + 3 * 341) / 3 + 1);
+        assert!(!m.cart.irq_level(), "line 3's hook does not raise it again");
+        // The status keeps only the in-frame flag until the frame ends.
+        assert_eq!(m.bus().read(0x5204, 9000 / 3), 0x40);
+        m.advance_ppu(FRAME_DOTS / 3 + 1);
+        assert!(m.frame_done);
+        assert_eq!(m.bus().read(0x5204, FRAME_DOTS / 3 + 1), 0x00);
+    }
+
+    #[test]
+    fn mmc5_scanline_irq_needs_rendering() {
+        let mut m = Machine::new(&mmc5_rom()).unwrap();
+        while m.ppu.advance(u32::MAX, &mut m.cart) && m.ppu.ppudead != 0 {}
+        m.bus().write(0x5203, 2, 0);
+        m.bus().write(0x5204, 0x80, 0);
+        m.advance_ppu(8184 / 3 + 1);
+        assert!(!m.cart.irq_level());
+        assert_eq!(m.bus().read(0x5204, 8187 / 3), 0x00, "never in frame");
+    }
+
+    #[test]
+    fn mmc5_scanline_irq_reaches_the_cpu_once_per_frame_only_when_enabled() {
+        let mut m = Machine::new(&mmc5_irq_rom(0x80)).unwrap();
+        for _ in 0..4 {
+            m.run_frame();
+        }
+        // The first two frames are the PPU's warm-up; after that one
+        // acknowledged IRQ per frame (an unacknowledged line would re-enter).
+        assert_eq!(m.ram[0], 2, "one acknowledged IRQ per drawn frame");
+        let mut m = Machine::new(&mmc5_irq_rom(0x00)).unwrap();
+        for _ in 0..4 {
+            m.run_frame();
+        }
+        assert_eq!(m.ram[0], 0, "disabled");
     }
 }

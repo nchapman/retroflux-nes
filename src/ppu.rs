@@ -39,6 +39,7 @@ const ADDR_RELOAD: u32 = 7486;
 const VIS_START: u32 = 7502;
 
 // Dots within a visible scanline.
+const LINE_HOOK_DOT: u32 = 0;
 const RENDER_DOT: u32 = 256;
 const HRELOAD_DOT: u32 = 262;
 /// Mapper scanline hook (the reference's hblank IRQ hook), ten dots after the line end.
@@ -272,7 +273,7 @@ impl Ppu {
         let target = target.min(end);
         if self.ppudead != 0 {
             if target >= end {
-                self.end_frame();
+                self.end_frame(cart);
                 return true;
             }
             self.dots = target;
@@ -286,7 +287,7 @@ impl Ppu {
             }
             self.dots = next;
             if next >= end {
-                self.end_frame();
+                self.end_frame(cart);
                 return true;
             }
             self.fire_event(cart);
@@ -314,7 +315,7 @@ impl Ppu {
         } else if off < ARM_DOT {
             (n, ARM_DOT)
         } else {
-            (n + 1, RENDER_DOT)
+            (n + 1, LINE_HOOK_DOT)
         };
         if (n as usize) < LINES {
             next = next.min(self.line_dot(n as usize, off));
@@ -372,6 +373,11 @@ impl Ppu {
         let rel = self.dots - self.vis_base();
         let n = (rel / DOTS_PER_LINE) as usize;
         match rel % DOTS_PER_LINE {
+            LINE_HOOK_DOT => {
+                if self.rendering() {
+                    cart.line_start_hook(n);
+                }
+            }
             RENDER_DOT => {
                 self.raster.hook_pending = self.hook_enabled();
                 self.finish_line(n, cart);
@@ -383,7 +389,7 @@ impl Ppu {
         }
     }
 
-    fn end_frame(&mut self) {
+    fn end_frame(&mut self, cart: &mut Cartridge) {
         if self.ppudead != 0 {
             // Warm-up: the reference fills the whole image with the plain backdrop colour.
             self.frame.fill(PALETTE[0]);
@@ -392,6 +398,10 @@ impl Ppu {
             self.convert();
             self.drawn = true;
             self.kook ^= 1;
+            // Past the last visible line: MMC5 ends its scanline count here.
+            if self.rendering() {
+                cart.line_start_hook(LINES);
+            }
         }
         self.dots = 0;
     }
@@ -586,8 +596,9 @@ impl Ppu {
         self.raster.pshift[0] <<= 8;
         self.raster.pshift[1] <<= 8;
         let vadr = (tile << 4) + vofs;
-        let lo = cart.ppu_read(vadr as u16);
-        let hi = cart.ppu_read((vadr + 8) as u16);
+        let sprite16 = self.ctrl & 0x20 != 0;
+        let lo = cart.ppu_read_bg(vadr as u16, sprite16);
+        let hi = cart.ppu_read_bg((vadr + 8) as u16, sprite16);
         self.raster.pshift[0] |= lo as u32;
         self.raster.pshift[1] |= hi as u32;
         if *addr & 0x1f == 0x1f {
@@ -692,7 +703,7 @@ impl Ppu {
                 self.raster.blurp = true;
             }
             let row = self.sprite_row(tile, attr, t, vofs) as u16;
-            let (lo, hi) = (cart.ppu_read(row), cart.ppu_read(row + 8));
+            let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
             self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
             self.raster.numsprites += 1;
         }
@@ -767,7 +778,7 @@ impl Ppu {
     /// Read a PPU register (`addr` is $2000-$2007 mirrored) at frame dot `dots`.
     pub fn read(&mut self, addr: u16, dots: u32, cart: &Cartridge) -> u8 {
         let r = addr & 7;
-        if r == 7 || self.raster.sphitx != NO_HIT {
+        if r == 7 || self.raster.sphitx != NO_HIT || cart.watches_line() {
             self.line_update(dots, cart);
         }
         match r {
@@ -824,8 +835,7 @@ impl Ppu {
         if addr < 0x2000 {
             cart.ppu_read(addr)
         } else if addr < 0x3f00 {
-            let off = cart.nametable_offset(addr, 2);
-            self.vram[off & 0x7ff]
+            cart.nametable_read(addr, &self.vram)
         } else {
             self.read_palette(addr)
         }
@@ -916,8 +926,7 @@ impl Ppu {
         if tmp < 0x2000 {
             cart.ppu_write(tmp, v);
         } else if tmp < 0x3f00 {
-            let off = cart.nametable_offset(tmp, 2);
-            self.vram[off & 0x7ff] = v;
+            cart.nametable_write(tmp, v, &mut self.vram);
         } else if tmp & 3 == 0 {
             let val = v & 0x3f;
             if tmp & 0xc == 0 {

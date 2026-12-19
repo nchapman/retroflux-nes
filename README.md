@@ -1,9 +1,11 @@
 # retroflux-nes
 
-Level 0: a synthetic moving bar and stereo tone, not a system emulator.
-`src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the
+An NES emulator matching the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
+CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
+`src/lib.rs` adapts it to the
 [Retroflux SDK](https://github.com/nchapman/retroflux/blob/e80aacb6fea08b72042d3a9702f03b9db8f9b959/CORE_SDK.md),
-and `libretro/` exports the same implementation. No ROM or reference required.
+and `libretro/` exports the same implementation; `tests/parity.rs` runs both
+side by side. No ROM or reference is required for `mise run check`.
 
 Install mise and a C compiler/linker (on Linux also install `pkg-config`,
 `libasound2-dev` and `libudev-dev`). Review `mise.toml`, then run:
@@ -24,7 +26,7 @@ The first check resolves dependencies. Commit the resulting `Cargo.lock`.
 With the Retroflux frontend on PATH, try the debug build (Linux: use `.so`):
 
 ```sh
-retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --frames 60
+retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --frames 60 game.nes
 ```
 
 Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.

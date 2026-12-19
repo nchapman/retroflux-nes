@@ -1,7 +1,7 @@
 //! Cartridge mapping for the CPU and PPU buses.
 //!
 //! Seven boards are supported. NROM (mapper 0) is fixed: PRG ROM at `$8000-$FFFF`
-//! (16 KiB images mirror), optional PRG RAM at `$6000-$7FFF`, and CHR ROM or
+//! (16 KiB images mirror), 8 KiB of PRG RAM at `$6000-$7FFF`, and CHR ROM or
 //! CHR RAM at PPU `$0000-$1FFF`. Three latch boards take the last byte written
 //! through them as a bank latch (reset keeps it; only a power cycle clears it):
 //! UxROM (mapper 2) switches 16 KiB at `$8000-$BFFF` from writes to
@@ -11,7 +11,15 @@
 //! nametable (latch bit 4) from any write to `$4020-$FFFF`. UxROM and CNROM
 //! always carry 8 KiB of PRG RAM, AxROM 8 KiB of CHR RAM; NES 2.0 submapper 2
 //! on UxROM and CNROM makes the latch the written value ANDed with the ROM byte
-//! it lands on.
+//! it lands on. Work RAM sizes follow the reference boards, not the header's
+//! RAM size byte: the latch boards and MMC3 always carry 8 KiB, NROM 8 KiB,
+//! and MMC1 and MMC5 take a NES 2.0 header's word.
+//!
+//! The header's battery flag selects the save window of work RAM
+//! ([`Cartridge::save_ram`]): all of it on NROM, UxROM, CNROM, MMC3 and
+//! plain-iNES MMC1; the declared save size (8-32 KiB) at the end of MMC1's
+//! work RAM; and on MMC5 the declared size clamped to the allocation, or its
+//! first 8 KiB of a 16 KiB window or 32 KiB of a larger one.
 //!
 //! MMC1 (mapper 1) shifts one bit per write to `$8000-$FFFF` into a register
 //! chosen by the write's address (control, CHR bank 0, CHR bank 1, PRG bank);
@@ -48,6 +56,7 @@
 //! ExRAM attribute modes of `$5104` are stored but render like mode 0.
 
 use crate::rom::{Mirroring, Rom};
+use crate::snapshot::snapshot_record;
 
 /// MMC1 serial register state.
 #[derive(Clone, Debug)]
@@ -60,6 +69,13 @@ struct Mmc1 {
     /// CPU cycle of the last reset write; the two cycles after it ignore writes.
     lreset: u64,
 }
+
+snapshot_record!(Mmc1 {
+    regs,
+    buffer,
+    shift,
+    lreset
+});
 
 impl Mmc1 {
     /// Registers after power-on or a reset pulse, like the reference's.
@@ -125,6 +141,18 @@ struct Mmc3 {
     irq: bool,
 }
 
+snapshot_record!(Mmc3 {
+    cmd,
+    regs,
+    a000,
+    a001,
+    count,
+    latch,
+    reload,
+    irq_enable,
+    irq
+});
+
 impl Mmc3 {
     /// Register state after power-on, like the reference's.
     const fn power() -> Self {
@@ -155,7 +183,7 @@ impl Mmc3 {
 /// What one 8 KiB CPU slot shows under MMC5: PRG ROM at a byte offset, work
 /// RAM at a byte offset, or nothing (reads are open bus).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mmc5Slot {
+pub(crate) enum Mmc5Slot {
     Rom(usize),
     Wram(usize),
     Open,
@@ -207,6 +235,34 @@ struct Mmc5 {
     slot6000: Mmc5Slot,
     layout: [Mmc5Slot; 4],
 }
+
+snapshot_record!(Mmc5 {
+    prg,
+    chr_a,
+    chr_b,
+    chr_high,
+    chr_b_mode,
+    cpu_chr_a,
+    prg_mode,
+    chr_size,
+    chr_mode,
+    nt,
+    nt_fill,
+    at_fill,
+    wram_page,
+    wram_mask,
+    irq_scanline,
+    irq_enable,
+    irq_r,
+    line_counter,
+    irq_line,
+    mul,
+    sp_mode,
+    sp_scroll,
+    sp_page,
+    slot6000,
+    layout
+});
 
 impl Mmc5 {
     /// Register state after power-on, with the layout derived for a PRG image
@@ -332,12 +388,60 @@ impl Mmc5Slot {
     }
 }
 
+/// Work RAM a NES 2.0 header declares for MMC1 and MMC5: the work and save
+/// sizes together, in whole KiB between 8 and `max_kib`; none when unset.
+fn nes2_wram(rom: &Rom, max_kib: usize) -> usize {
+    match (rom.prg_ram + rom.prg_ram_save) / 1024 {
+        0 => 0,
+        n => n.clamp(8, max_kib) * 1024,
+    }
+}
+
+/// Where the battery-backed window of `prg_ram` starts and how long it is,
+/// following the reference boards; empty when the header has no battery.
+fn save_window(rom: &Rom, prg_ram: usize) -> (usize, usize) {
+    if !rom.battery || prg_ram == 0 {
+        return (0, 0);
+    }
+    match rom.mapper {
+        // MMC1 keeps the declared save size (8-32 KiB) at the end of work RAM;
+        // plain iNES saves all 8 KiB.
+        1 if rom.nes2 => {
+            let work = prg_ram / 1024;
+            let save = match rom.prg_ram_save / 1024 {
+                0 => return (0, 0),
+                n => n.clamp(8, 32).min(work),
+            };
+            (prg_ram - save * 1024, save * 1024)
+        }
+        // MMC5 saves the declared size, clamped to the allocation; without one,
+        // 8 KiB of a 16 KiB window or 32 KiB of a larger one.
+        5 if rom.nes2 && rom.prg_ram_save != 0 => (0, rom.prg_ram_save.min(prg_ram)),
+        5 => (
+            0,
+            if prg_ram <= 16 * 1024 {
+                8 * 1024
+            } else {
+                32 * 1024
+            },
+        ),
+        // NROM, UxROM, CNROM and MMC3 save all of their work RAM.
+        0 | 2..=4 => (0, prg_ram),
+        // MMC1 on plain iNES has nothing declared to keep apart.
+        1 => (0, prg_ram),
+        _ => (0, 0),
+    }
+}
+
 /// A loaded cartridge with its runtime mapper state.
 #[derive(Clone, Debug)]
 pub struct Cartridge {
     prg: Vec<u8>,
     chr: Vec<u8>,
     prg_ram: Vec<u8>,
+    /// Start and length of the battery-backed window of `prg_ram`.
+    save_offset: usize,
+    save_len: usize,
     chr_ram: Vec<u8>,
     mapper: u16,
     /// NES 2.0 submapper (zero for plain iNES).
@@ -357,6 +461,49 @@ pub struct Cartridge {
     /// ROM and the CPU drive the bus together, so a latch write is the written
     /// value ANDed with the ROM byte it lands on (UxROM and CNROM, submapper 2).
     bus_conflicts: bool,
+}
+
+/// MMC5 slots are byte offsets into the PRG and work RAM images; a record
+/// that names a window outside them is refused before any slot is used.
+impl crate::snapshot::Pack for Cartridge {
+    fn put(&self, w: &mut crate::snapshot::Writer) {
+        crate::snapshot::Pack::put(&self.prg_ram, w);
+        crate::snapshot::Pack::put(&self.chr_ram, w);
+        crate::snapshot::Pack::put(&self.latch, w);
+        crate::snapshot::Pack::put(&self.mmc1, w);
+        crate::snapshot::Pack::put(&self.mmc3, w);
+        crate::snapshot::Pack::put(&self.mmc5, w);
+        crate::snapshot::Pack::put(&self.ex_ram, w);
+    }
+
+    fn get(&mut self, r: &mut crate::snapshot::Reader) -> crate::snapshot::Result<()> {
+        crate::snapshot::Pack::get(&mut self.prg_ram, r)?;
+        crate::snapshot::Pack::get(&mut self.chr_ram, r)?;
+        crate::snapshot::Pack::get(&mut self.latch, r)?;
+        crate::snapshot::Pack::get(&mut self.mmc1, r)?;
+        crate::snapshot::Pack::get(&mut self.mmc3, r)?;
+        crate::snapshot::Pack::get(&mut self.mmc5, r)?;
+        crate::snapshot::Pack::get(&mut self.ex_ram, r)?;
+        let window = |slot: Mmc5Slot, len: usize| match slot {
+            Mmc5Slot::Open => true,
+            Mmc5Slot::Rom(o) | Mmc5Slot::Wram(o) => {
+                o.checked_add(0x2000).is_some_and(|end| end <= len)
+            }
+        };
+        let prg = self.prg.len();
+        let slots = [
+            (self.mmc5.slot6000, self.prg_ram.len()),
+            (self.mmc5.layout[0], prg),
+            (self.mmc5.layout[1], prg),
+            (self.mmc5.layout[2], prg),
+            (self.mmc5.layout[3], prg),
+        ];
+        if slots.iter().all(|&(slot, len)| window(slot, len)) {
+            Ok(())
+        } else {
+            Err(crate::snapshot::SnapshotError::Value("slot"))
+        }
+    }
 }
 
 impl Cartridge {
@@ -380,22 +527,14 @@ impl Cartridge {
             return Err(crate::rom::RomError::BadChrSize);
         }
         let prg_ram = match rom.mapper {
-            // UxROM, CNROM and MMC3 always carry 8 KiB of work RAM; AxROM has none.
-            2..=4 => 8 * 1024,
-            // MMC5 carries 64 KiB, or what a NES 2.0 header declares (8-64 KiB).
-            5 if rom.nes2 => match rom.prg_ram + rom.prg_ram_save {
-                0 => 0,
-                n => n.clamp(8 * 1024, 64 * 1024),
-            },
-            5 => 64 * 1024,
             7 => 0,
-            // MMC1 takes the header's word in NES 2.0 (8-32 KiB), 8 KiB otherwise.
-            1 if rom.nes2 => match rom.prg_ram {
-                0 => 0,
-                n => n.clamp(8 * 1024, 32 * 1024),
-            },
-            1 => 8 * 1024,
-            _ => rom.prg_ram,
+            // MMC1 takes the header's word in NES 2.0 (8-32 KiB); 8 KiB otherwise.
+            1 if rom.nes2 => nes2_wram(rom, 32),
+            // MMC5 carries 64 KiB, or what a NES 2.0 header declares (8-64 KiB).
+            5 if rom.nes2 => nes2_wram(rom, 64),
+            5 => 64 * 1024,
+            // NROM, UxROM, CNROM and MMC3 always carry 8 KiB of work RAM.
+            _ => 8 * 1024,
         };
         let chr_ram = if rom.chr.is_empty() {
             // Like the reference: 8 KiB unless an NES 2.0 header says otherwise,
@@ -411,10 +550,13 @@ impl Cartridge {
         } else {
             Vec::new()
         };
+        let (save_offset, save_len) = save_window(rom, prg_ram);
         Ok(Self {
             prg: rom.prg.clone(),
             chr: rom.chr.clone(),
             prg_ram: vec![0u8; prg_ram],
+            save_offset,
+            save_len,
             chr_ram,
             mapper: rom.mapper,
             submapper: rom.submapper,
@@ -430,6 +572,16 @@ impl Cartridge {
             ex_ram: [0; 1024],
             bus_conflicts: matches!(rom.mapper, 2 | 3) && rom.nes2 && rom.submapper == 2,
         })
+    }
+
+    /// The battery-backed window of work RAM, empty for a header without a
+    /// battery; the module documentation lists the window per board.
+    pub fn save_ram(&self) -> &[u8] {
+        &self.prg_ram[self.save_offset..self.save_offset + self.save_len]
+    }
+
+    pub(crate) fn save_ram_mut(&mut self) -> &mut [u8] {
+        &mut self.prg_ram[self.save_offset..self.save_offset + self.save_len]
     }
 
     /// Reset the mapper state: MMC3 restores its registers (the reference
@@ -1623,6 +1775,144 @@ mod tests {
         assert_eq!(cart.prg_ram_read(0x6000), 0x33);
         shift(&mut cart, 0xa000, 0x08);
         assert_eq!(cart.prg_ram_read(0x6000), 0x44);
+    }
+
+    /// NES 2.0 size shift for a power-of-two RAM size in KiB.
+    fn size_shift(kib: u8) -> u8 {
+        match kib {
+            0 => 0,
+            8 => 7,
+            16 => 8,
+            32 => 9,
+            64 => 10,
+            _ => panic!("no test size for {kib} KiB"),
+        }
+    }
+
+    /// Image with the battery flag set: 32 KiB PRG and 8 KiB CHR (CHR RAM for
+    /// AxROM); `prg_ram_units` fills byte 8 for plain iNES, while NES 2.0
+    /// sizes are `(work KiB, save KiB)`.
+    fn battery_board(mapper: u8, prg_ram_units: u8, nes2: Option<(u8, u8)>) -> Cartridge {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 2;
+        v[5] = u8::from(mapper != 7);
+        v[6] = mapper << 4 | 0x02;
+        v[8] = prg_ram_units;
+        if let Some((work, save)) = nes2 {
+            v[7] = 0x08;
+            v[10] = size_shift(work) | size_shift(save) << 4;
+        }
+        v.resize(16 + 2 * 0x4000 + usize::from(mapper != 7) * 0x2000, 0);
+        Cartridge::new(&parse(&v).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn nrom_work_ram_is_8k_whatever_the_header_declares() {
+        assert_eq!(board(0, 2, 1, None).prg_ram.len(), 8192, "no size declared");
+        assert_eq!(
+            battery_board(0, 3, None).prg_ram.len(),
+            8192,
+            "three units declared"
+        );
+        assert_eq!(
+            battery_board(0, 0, Some((0, 0))).prg_ram.len(),
+            8192,
+            "NES 2.0 declares none"
+        );
+    }
+
+    #[test]
+    fn battery_window_follows_the_reference_boards() {
+        // NROM, UxROM, CNROM and MMC3 save all 8 KiB of work RAM; AxROM has
+        // none, and nothing is saved without the battery flag.
+        for mapper in [0, 2, 3, 4] {
+            let cart = battery_board(mapper, 0, None);
+            assert_eq!(
+                (cart.save_offset, cart.save_ram().len()),
+                (0, 8192),
+                "mapper {mapper}"
+            );
+        }
+        assert!(battery_board(7, 0, None).save_ram().is_empty());
+        assert!(board(0, 2, 1, None).save_ram().is_empty());
+
+        // MMC1: plain iNES saves all 8 KiB; NES 2.0 keeps the declared save size
+        // (8-32 KiB) at the end of work RAM and saves nothing without one.
+        let cart = battery_board(1, 0, None);
+        assert_eq!((cart.save_offset, cart.save_ram().len()), (0, 8192));
+        // SOROM: the save half is the second 8 KiB bank, picked by CHR bank 0 bit 3.
+        let mut cart = battery_board(1, 0, Some((8, 8)));
+        assert_eq!(cart.prg_ram.len(), 16384);
+        assert_eq!((cart.save_offset, cart.save_ram().len()), (8192, 8192));
+        cart.cpu_write(0x6000, 0x11, 100);
+        shift(&mut cart, 0xa000, 0x08);
+        cart.cpu_write(0x6000, 0x42, 200);
+        assert_eq!(
+            cart.save_ram()[0],
+            0x42,
+            "the window is the bank the save bit selects"
+        );
+        assert_eq!(cart.prg_ram[0], 0x11, "the work half is outside the window");
+        // SXROM: 8 KiB of work and 32 KiB of save clamp to the 32 KiB MMC1 maps.
+        let cart = battery_board(1, 0, Some((8, 32)));
+        assert_eq!(cart.prg_ram.len(), 32768);
+        assert_eq!((cart.save_offset, cart.save_ram().len()), (0, 32768));
+        let cart = battery_board(1, 0, Some((16, 0)));
+        assert_eq!(cart.prg_ram.len(), 16384);
+        assert!(cart.save_ram().is_empty(), "no declared save size");
+
+        // MMC5: 64 KiB of work RAM saves its first 32 KiB; a NES 2.0 header
+        // narrows the window to 8 KiB, to the declared save size, or to the
+        // whole allocation once the declared size reaches it.
+        let cart = battery_board(5, 0, None);
+        assert_eq!((cart.save_offset, cart.save_ram().len()), (0, 32768));
+        let cart = battery_board(5, 0, Some((8, 0)));
+        assert_eq!(cart.prg_ram.len(), 8192);
+        assert_eq!(cart.save_ram().len(), 8192);
+        let cart = battery_board(5, 0, Some((8, 8)));
+        assert_eq!(cart.prg_ram.len(), 16384);
+        assert_eq!(cart.save_ram().len(), 8192);
+        let cart = battery_board(5, 0, Some((32, 64)));
+        assert_eq!(cart.prg_ram.len(), 65536);
+        assert_eq!(cart.save_ram().len(), 65536, "clamped to the allocation");
+    }
+
+    #[test]
+    fn cartridge_record_refuses_mmc5_slots_outside_their_images() {
+        use crate::snapshot::{Pack, Reader, SnapshotError, Writer};
+        fn record(cart: &Cartridge) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            Pack::put(cart, &mut Writer::new(&mut bytes));
+            bytes
+        }
+        let mut cart = board(5, 2, 1, None);
+        let mut back = board(5, 2, 1, None);
+        Pack::get(&mut back, &mut Reader::new(&record(&cart))).unwrap();
+
+        // `$6000-$7FFF` is work RAM page 0: tag 2 and eight offset bytes, right
+        // before the layout and the 1 KiB of external RAM.
+        let bytes = record(&cart);
+        let mut layout = Vec::new();
+        Pack::put(&cart.mmc5.layout, &mut Writer::new(&mut layout));
+        let slot = bytes.len() - 1024 - layout.len() - 9;
+        assert_eq!(&bytes[slot..slot + 3], &[2, 0, 0]);
+        let mut corrupt = bytes;
+        corrupt[slot + 8] = 0xff;
+        assert_eq!(
+            Pack::get(&mut back, &mut Reader::new(&corrupt)),
+            Err(SnapshotError::Value("slot"))
+        );
+
+        // A layout window past the PRG image is refused; the last one is not.
+        cart.mmc5.layout[0] = Mmc5Slot::Rom(cart.prg.len());
+        assert_eq!(
+            Pack::get(&mut back, &mut Reader::new(&record(&cart))),
+            Err(SnapshotError::Value("slot"))
+        );
+        cart.mmc5.layout[0] = Mmc5Slot::Rom(cart.prg.len() - 0x2000);
+        Pack::get(&mut back, &mut Reader::new(&record(&cart))).unwrap();
+        assert_eq!(back.mmc5.layout[0], Mmc5Slot::Rom(cart.prg.len() - 0x2000));
     }
 
     #[test]

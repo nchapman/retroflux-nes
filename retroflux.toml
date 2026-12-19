@@ -26,3 +26,9 @@ group = "acceptance"
 plan = "suites/gameplay/acceptance/tas.json"
 workspace = "gameplay/tas"
 pins = "suites/gameplay/acceptance/tas.sha256"
+
+# Neither FCEUmm nor this core exposes video RAM to the libretro host, so the
+# restore checks replay system RAM. Battery probes wait for a frozen case with
+# save RAM; no acceptance header declares one.
+[transitions]
+replay_memory = ["system"]

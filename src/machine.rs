@@ -10,10 +10,11 @@ use crate::apu::Apu;
 use crate::board::Cartridge;
 use crate::cpu::{Bus, Cpu};
 use crate::ppu::Ppu;
-use crate::rom::{self, Rom};
+use crate::rom::{self, Mirroring, Rom};
 use retroflux_sdk::{Button, Joypad, StereoSample};
 
 pub use crate::ppu::{HEIGHT, WIDTH};
+use crate::snapshot::{Pack, Reader, SnapshotError, Writer, snapshot_record};
 
 /// NTSC frame rate measured on the pinned core.
 pub const FPS: f64 = 1_008_307_711.0 / 16_777_215.0;
@@ -21,6 +22,40 @@ pub const FPS: f64 = 1_008_307_711.0 / 16_777_215.0;
 pub const SAMPLE_RATE: usize = 48_000;
 /// Dots in a full frame (one less on odd frames).
 const FRAME_DOTS: u64 = 89_342;
+
+/// Snapshot header: the magic, a format version, the mode and the content identity.
+const SNAPSHOT_MAGIC: [u8; 6] = *b"RFXNES";
+const SNAPSHOT_VERSION: u16 = 1;
+const SNAPSHOT_MODE_NTSC: u8 = 1;
+const SNAPSHOT_HEADER: usize = 17;
+
+/// FNV-1a over the ROM images and the header facts that shape the machine, so
+/// a snapshot is only restored into the content it was made from.
+fn content_identity(rom: &Rom) -> u64 {
+    const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = BASIS;
+    let mut fold = |bytes: &[u8]| {
+        for &b in bytes {
+            hash = (hash ^ u64::from(b)).wrapping_mul(PRIME);
+        }
+    };
+    fold(&rom.mapper.to_le_bytes());
+    fold(&[rom.submapper, u8::from(rom.battery), u8::from(rom.nes2)]);
+    fold(&[match rom.mirroring {
+        Mirroring::Horizontal => 0,
+        Mirroring::Vertical => 1,
+        Mirroring::FourScreen => 2,
+        Mirroring::SingleScreen0 => 3,
+        Mirroring::SingleScreen1 => 4,
+    }]);
+    for size in [rom.prg_ram, rom.prg_ram_save, rom.chr_ram] {
+        fold(&(size as u64).to_le_bytes());
+    }
+    fold(&rom.prg);
+    fold(&rom.chr);
+    hash
+}
 
 /// Both controller ports behind `$4016`/`$4017`, sharing one strobe.
 ///
@@ -35,6 +70,8 @@ struct Ports {
     /// reference's `uint8_t` counters).
     readbit: [u8; 2],
 }
+
+snapshot_record!(Ports { strobe, readbit });
 
 impl Ports {
     /// Handle a `$4016` write: a 1→0 strobe edge restarts both ports' counters.
@@ -58,7 +95,10 @@ impl Ports {
 }
 
 /// A loaded, runnable machine.
+#[derive(Clone, Debug)]
 pub struct Machine {
+    /// Hash of the loaded content and its header facts; snapshots carry it.
+    identity: u64,
     cpu: Cpu,
     apu: Apu,
     ppu: Ppu,
@@ -80,6 +120,22 @@ pub struct Machine {
     pub samples: Vec<StereoSample>,
 }
 
+snapshot_record!(Machine {
+    cpu,
+    apu,
+    ppu,
+    cart,
+    ram,
+    ports,
+    open_bus,
+    pad,
+    total_dots,
+    frame_end_ts,
+    oam_dma,
+    apu_dma,
+    frame_done,
+});
+
 impl Machine {
     /// Build a machine from a parsed ROM.
     pub fn new(rom: &Rom) -> Result<Self, rom::RomError> {
@@ -87,6 +143,7 @@ impl Machine {
         let mut ram = [0u8; 2048];
         ram.fill(0xff);
         Ok(Self {
+            identity: content_identity(rom),
             cpu: Cpu::power(),
             apu: Apu::power(),
             ppu: Ppu::power(),
@@ -102,6 +159,65 @@ impl Machine {
             frame_done: false,
             samples: Vec::new(),
         })
+    }
+
+    /// The console's 2 KiB work RAM.
+    pub fn system_ram(&self) -> &[u8] {
+        &self.ram
+    }
+
+    /// The cartridge's battery-backed work RAM, empty without a battery.
+    pub fn save_ram(&self) -> &[u8] {
+        self.cart.save_ram()
+    }
+
+    /// The same window, writable: the SDK keeps it in step with the host's save.
+    pub(crate) fn save_ram_mut(&mut self) -> &mut [u8] {
+        self.cart.save_ram_mut()
+    }
+
+    /// Encode every byte of guest state except the ROM images and the frame
+    /// output, behind a header naming this format, the mode and the content.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SNAPSHOT_HEADER + 300_000);
+        out.extend_from_slice(&SNAPSHOT_MAGIC);
+        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        out.push(SNAPSHOT_MODE_NTSC);
+        out.extend_from_slice(&self.identity.to_le_bytes());
+        Pack::put(self, &mut Writer::new(&mut out));
+        out
+    }
+
+    /// Read a [`Machine::snapshot`] record into this machine, which must be
+    /// freshly built from the same content. Nothing changes unless the header
+    /// names this format for this content and every field decodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Format`] for a foreign record,
+    /// [`SnapshotError::Content`] when it was made for other content or mode,
+    /// and [`SnapshotError::Length`] or [`SnapshotError::Value`] when a field
+    /// does not decode.
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
+        let header = bytes.get(..SNAPSHOT_HEADER).ok_or(SnapshotError::Format)?;
+        if header[..6] != SNAPSHOT_MAGIC || header[6..8] != SNAPSHOT_VERSION.to_le_bytes() {
+            return Err(SnapshotError::Format);
+        }
+        let identity = u64::from_le_bytes(
+            header[9..17]
+                .try_into()
+                .map_err(|_| SnapshotError::Format)?,
+        );
+        if header[8] != SNAPSHOT_MODE_NTSC || identity != self.identity {
+            return Err(SnapshotError::Content);
+        }
+        // Decode into a copy so that a record failing late leaves this machine untouched.
+        let mut r = Reader::new(&bytes[SNAPSHOT_HEADER..]);
+        let mut decoded = self.clone();
+        Pack::get(&mut decoded, &mut r)?;
+        r.finish()?;
+        *self = decoded;
+        Ok(())
     }
 
     /// Soft reset between frames: register files restart, memory contents persist.
@@ -719,5 +835,111 @@ mod tests {
             m.run_frame();
         }
         assert_eq!(m.ram[0], 0, "disabled");
+    }
+
+    /// Pads that change every frame so the ports stay in motion.
+    fn pads(frame: usize) -> [Joypad; 2] {
+        let bits = |seed: usize| {
+            Joypad(
+                ((seed * 0x9e37 + 0x1234) & 0xff) as u16
+                    | (((seed.wrapping_mul(31) >> 3) & 0xff) as u16) << 8,
+            )
+        };
+        [bits(frame), bits(frame + 7)]
+    }
+
+    #[test]
+    fn snapshot_restores_every_byte_of_state_and_the_machine_continues_identically() {
+        let roms = [
+            cnrom_rom(),
+            mmc1_rom(),
+            mmc3_irq_rom(0x18),
+            axrom_rom(),
+            mmc5_irq_rom(0x80),
+        ];
+        for rom in roms {
+            let mut m = Machine::new(&rom).unwrap();
+            for f in 0..200 {
+                m.set_input(pads(f));
+                m.run_frame();
+            }
+            let snap = m.snapshot();
+            let mut fresh = Machine::new(&rom).unwrap();
+            fresh.restore(&snap).unwrap();
+            assert_eq!(fresh.snapshot(), snap, "restoring reproduces the record");
+            let mut original = m.clone();
+            original.ppu.frame = fresh.ppu.frame.clone();
+            original.samples = fresh.samples.clone();
+            assert_eq!(
+                format!("{original:?}"),
+                format!("{fresh:?}"),
+                "mapper {}: every field restored",
+                rom.mapper
+            );
+            for f in 200..260 {
+                for m in [&mut original, &mut fresh] {
+                    m.set_input(pads(f));
+                    m.run_frame();
+                }
+                assert_eq!(original.ppu_frame(), fresh.ppu_frame());
+                assert_eq!(
+                    format!("{:?}", original.samples),
+                    format!("{:?}", fresh.samples)
+                );
+                assert_eq!(original.system_ram(), fresh.system_ram());
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_foreign_short_long_and_other_content_records_untouched() {
+        let rom = mmc3_irq_rom(0x18);
+        let mut m = Machine::new(&rom).unwrap();
+        for f in 0..30 {
+            m.set_input(pads(f));
+            m.run_frame();
+        }
+        let snap = m.snapshot();
+        let fresh_image = || format!("{:?}", Machine::new(&rom).unwrap());
+
+        let mut other = Machine::new(&mmc1_rom()).unwrap();
+        assert_eq!(other.restore(&snap), Err(SnapshotError::Content));
+        assert_eq!(
+            format!("{other:?}"),
+            format!("{:?}", Machine::new(&mmc1_rom()).unwrap())
+        );
+        // The same program with one ROM byte changed is other content too.
+        let mut changed = rom.clone();
+        changed.prg[0x100] ^= 0xff;
+        let mut other = Machine::new(&changed).unwrap();
+        assert_eq!(other.restore(&snap), Err(SnapshotError::Content));
+
+        let mut target = Machine::new(&rom).unwrap();
+        for bad in [
+            Vec::new(),
+            snap[1..].to_vec(),
+            snap[..SNAPSHOT_HEADER - 1].to_vec(),
+        ] {
+            assert_eq!(target.restore(&bad), Err(SnapshotError::Format));
+        }
+        let mut bad_version = snap.clone();
+        bad_version[6] = 2;
+        assert_eq!(target.restore(&bad_version), Err(SnapshotError::Format));
+        let mut bad_mode = snap.clone();
+        bad_mode[8] = 2;
+        assert_eq!(target.restore(&bad_mode), Err(SnapshotError::Content));
+        let mut trailing = snap.clone();
+        trailing.push(0);
+        assert_eq!(target.restore(&trailing), Err(SnapshotError::Length));
+        for short in [&snap[..snap.len() - 1], &snap[..SNAPSHOT_HEADER]] {
+            assert_eq!(target.restore(short), Err(SnapshotError::Length));
+        }
+        assert_eq!(
+            format!("{target:?}"),
+            fresh_image(),
+            "no failed restore changes the machine"
+        );
+        target.restore(&snap).unwrap();
+        assert_ne!(format!("{target:?}"), fresh_image());
     }
 }

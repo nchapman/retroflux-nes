@@ -18,6 +18,8 @@ pub trait Bus {
     fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32;
 }
 
+use crate::snapshot::snapshot_record;
+
 const C: u8 = 0x01;
 const Z: u8 = 0x02;
 const I: u8 = 0x04;
@@ -80,6 +82,22 @@ impl Default for Cpu {
         Self::power()
     }
 }
+
+snapshot_record!(Cpu {
+    a,
+    x,
+    y,
+    s,
+    p,
+    pc,
+    ts,
+    hook_ts,
+    nmi_pending,
+    nmi_delayed,
+    irq_line,
+    reset_pending,
+    jammed,
+});
 
 impl Cpu {
     /// Power-on state: registers cleared, S=$FD, reset asserted.

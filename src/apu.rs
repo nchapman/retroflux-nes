@@ -5,6 +5,7 @@
 //! the two-stage post filter, and emits the actual 48 kHz sample count for the
 //! frame. Constants were measured on the reference (see `tables`).
 
+use crate::snapshot::snapshot_record;
 use crate::tables::{DMC_TABLE, LENGTH_TABLE, NOISE_TABLE, RECT_DUTIES, WL1_BASE, WL2_BASE};
 use retroflux_sdk::StereoSample;
 
@@ -100,6 +101,63 @@ pub struct Apu {
     mmc5: Mmc5Sound,
 }
 
+snapshot_record!(Apu {
+    wave,
+    sq_chbc,
+    sqacc,
+    duty,
+    duty_mode,
+    freq,
+    length,
+    sq_enabled,
+    sweep_reg,
+    acc1,
+    acc2,
+    tnd_chbc,
+    triacc,
+    noiseacc,
+    tristep,
+    tcout,
+    nreg,
+    tri_period,
+    tri_len,
+    tricount,
+    noise_len,
+    noise_period,
+    noise_short,
+    dmc,
+    tnd_enabled,
+    dmc_format,
+    dmc_period,
+    dmc_acc,
+    dmc_bits,
+    dmc_shift,
+    dmc_have_sample,
+    dmc_have_dma,
+    dmc_buf,
+    dmc_addr,
+    dmc_size,
+    dmc_addr_latch,
+    dmc_size_latch,
+    fhcnt,
+    fcnt,
+    acc,
+    next_hook,
+    psg,
+    tri_mode,
+    sweep_count,
+    sweep_reload,
+    sweep_on,
+    env_reload,
+    env_decvol,
+    env_count,
+    offs,
+    irq_frame_mode,
+    frame_irq,
+    dmc_irq,
+    mmc5,
+});
+
 /// MMC5 expansion sound: two pulse channels without sweep, envelope decay or
 /// length counter, and a PCM DAC. Each channel is flushed to the output up to
 /// the sample it was last brought current to.
@@ -119,6 +177,17 @@ struct Mmc5Sound {
     /// Output position each channel (pulse 0, pulse 1, PCM) was flushed to.
     bc: [u32; 3],
 }
+
+snapshot_record!(Mmc5Sound {
+    wl,
+    env,
+    running,
+    raw,
+    rawcontrol,
+    dcount,
+    vcount,
+    bc
+});
 
 impl Default for Apu {
     fn default() -> Self {

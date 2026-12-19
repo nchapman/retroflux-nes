@@ -12,6 +12,7 @@
 //! and present a plain backdrop image (`ppudead`).
 
 use crate::board::Cartridge;
+use crate::snapshot::snapshot_record;
 use crate::tables::{EMPHASIS, PALETTE};
 
 /// Visible output width.
@@ -110,6 +111,33 @@ pub struct Ppu {
     raster: Raster,
 }
 
+snapshot_record!(Ppu {
+    ctrl,
+    mask,
+    status,
+    oam_addr,
+    oam_layout,
+    vtoggle,
+    x_offset,
+    temp_addr,
+    refresh_addr,
+    vram_buffer,
+    gen_latch,
+    vram,
+    pal,
+    upal,
+    oam,
+    kook,
+    ppudead,
+    dots,
+    drawn,
+    nmi_edge,
+    nmi_delayed,
+    pixels,
+    emph_lines,
+    raster,
+});
+
 /// Progressive scanline renderer: the current line is drawn in tile-sized chunks.
 #[derive(Clone, Debug)]
 struct Raster {
@@ -147,6 +175,25 @@ struct Raster {
     /// Opaque-pixel mask of sprite 0 on the current line.
     sphitdata: u8,
 }
+
+snapshot_record!(Raster {
+    armed_at,
+    hook_pending,
+    active,
+    firsttile,
+    pline,
+    pshift,
+    atlatch,
+    tofix,
+    bg,
+    sprline,
+    sprbuf,
+    numsprites,
+    blurp,
+    spork,
+    sphitx,
+    sphitdata,
+});
 
 impl Default for Ppu {
     fn default() -> Self {

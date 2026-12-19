@@ -10,6 +10,8 @@
 
 mod machine;
 mod options;
+#[cfg(feature = "registers")]
+pub mod registers;
 mod snapshot;
 
 pub mod apu;

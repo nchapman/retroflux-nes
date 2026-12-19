@@ -27,10 +27,22 @@ publish.workspace = true
 [lib]
 name = "native_retroflux_nes"
 
+[features]
+registers = []
+
 [dependencies]
 retroflux-sdk.workspace = true
 
+[[example]]
+name = "registers"
+required-features = ["registers"]
+
 [dev-dependencies]
+blake3 = "1.8"
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "5d6e7f2be989b924834b4b35845e7ab20bca9784" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
 retroflux-test-host.workspace = true
 retroflux-libretro.workspace = true
 retroflux-core.workspace = true

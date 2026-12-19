@@ -30,6 +30,45 @@ window and at the first event that must stop it.
 Install both tools before `mise run release:check`, which also needs trusted
 private inputs. A public check cannot establish frozen gameplay parity.
 
+## Inspect register accesses during frozen gameplay
+
+From this checkout with private [acceptance inputs](../suites/gameplay/README.md):
+
+```sh
+umask 077
+mkdir -p target
+mise run coverage:registers > target/registers.json
+jq '.routes[] | {suite, id, frames, addresses: (.registers | length)}' target/registers.json
+jq '.io.registers[] | select(.writes.count > 0 and .reads.count == 0)' target/registers.json
+```
+
+Pinned Lab verifies the complete group and pipes the private workload to
+the [native runner](../examples/registers.rs). It rechecks input identities
+and plays every step from a fresh load using SDK defaults. No reference,
+new recordings, external saves or decision server. Keep reports private:
+they include case and input identities. Use only successful output. The
+runner rejects incomplete rosters, option overrides, workloads over 256 KiB
+and groups over 500,000 steps. Use trusted, immutable files: the runner
+preflights file sizes (64 MiB each) and limits ROMs to 64 MiB. Lab's ZIP
+and recording readers reopen paths; don't modify inputs during verification
+or replay.
+
+PPU mirrors in `$2000–$3fff` fold to `$2000–$2007`; CPU I/O uses
+`$4000–$4017`. Includes modeled dummy reads, both read-modify-write
+stores and OAM DMA source reads in range and writes to `$2004`. During
+capture, status polling and RAM-to-OAM transfers take the individual bus
+paths instead of folding the reads or writes. Excludes instruction bytes,
+renderer traffic, cartridge registers and internal updates. The acceptance
+group includes both the NTSC and TAS suites.
+
+In `retroflux-nes.register-coverage.v1`, each route lists sorted numeric
+addresses. `io.registers` combines all routes. Each direction has a `count`
+and byte masks `seen_zero` and `seen_one` (bits observed clear or set at
+least once). Reads include open bus; writes include ignored values. Missing
+rows mean unobserved, not unused. These candidate-only observations prove
+neither device effects nor reference parity. They do not affect the Rust
+line coverage gate. The `registers` feature is off in ordinary builds.
+
 ## Comparing throughput
 
 From the root of a trusted Git checkout with a committed lockfile:

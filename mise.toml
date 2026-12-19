@@ -15,6 +15,10 @@ run = "cargo test --locked --workspace"
 description = "Check locked dependencies, advisory data, sources and licenses"
 run = "cargo deny --locked --workspace --all-features check"
 
+[tasks."coverage:registers"]
+description = "Report native register accesses for the full frozen acceptance group (private)"
+run = "bash tools/register-coverage.sh"
+
 [tasks.coverage]
 description = "Require 90% native line coverage without ROMs (requires cargo-llvm-cov)"
 run = "cargo llvm-cov --locked --fail-under-lines 90 -p retroflux-nes --lib --tests"
@@ -58,6 +62,7 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
+    "cargo test --locked --features registers --lib --example registers",
 ]
 
 [tasks."build:export"]

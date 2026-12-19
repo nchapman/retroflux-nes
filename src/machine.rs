@@ -371,6 +371,15 @@ fn nes_pad(pad: Joypad) -> u8 {
     v
 }
 
+#[cfg(feature = "registers")]
+fn register_address(addr: u16) -> Option<u32> {
+    match addr {
+        0x2000..=0x3fff => Some(u32::from(0x2000 | (addr & 7))),
+        0x4000..=0x4017 => Some(u32::from(addr)),
+        _ => None,
+    }
+}
+
 /// Split-borrow bus view handed to the CPU.
 struct BusView<'a> {
     ram: &'a mut [u8; 2048],
@@ -476,7 +485,14 @@ impl BusView<'_> {
         }
         let code = self.cart.code_window(cpu.pc);
         let status = match *code {
-            [0xad | 0x2c, 2, 0x20, ..] => self.ppu.stable_status(self.cart),
+            [0xad | 0x2c, 2, 0x20, ..] => {
+                // Even side-effect-free status polls are individual bus reads.
+                #[cfg(feature = "registers")]
+                if crate::registers::active() {
+                    return;
+                }
+                self.ppu.stable_status(self.cart)
+            }
             _ => None,
         };
         let wake = if status.is_some() {
@@ -493,7 +509,10 @@ impl BusView<'_> {
 
     /// OAM DMA: 256 alternating read/write cycles through $2004.
     fn run_oam_dma<const FAST: bool>(&mut self, page: u8, start: u64) {
-        if FAST && page < 0x20 {
+        let bulk = FAST && page < 0x20;
+        #[cfg(feature = "registers")]
+        let bulk = bulk && !crate::registers::active();
+        if bulk {
             self.catch_up();
             let bytes = &self.ram.as_chunks::<256>().0[usize::from(page & 7)];
             self.ppu.transfer_oam(bytes);
@@ -528,11 +547,10 @@ impl BusView<'_> {
             _ => *self.open_bus,
         }
     }
-}
 
-impl Bus for BusView<'_> {
+    // Instruction bytes use the same bus and side effects, but aren't data reads.
     #[inline(always)]
-    fn read(&mut self, addr: u16, ts: u64) -> u8 {
+    fn read_bus(&mut self, addr: u16, ts: u64) -> u8 {
         let v = if addr >= 0x8000 {
             self.cart
                 .read_prg(addr)
@@ -545,6 +563,18 @@ impl Bus for BusView<'_> {
         *self.open_bus = v;
         v
     }
+}
+
+impl Bus for BusView<'_> {
+    #[inline(always)]
+    fn read(&mut self, addr: u16, ts: u64) -> u8 {
+        let value = self.read_bus(addr, ts);
+        #[cfg(feature = "registers")]
+        if let Some(address) = register_address(addr) {
+            crate::registers::read(address, value);
+        }
+        value
+    }
 
     #[inline(always)]
     fn opcode(&mut self, pc: u16, ts: u64) -> u8 {
@@ -556,7 +586,7 @@ impl Bus for BusView<'_> {
             op
         } else {
             self.operands = None;
-            self.read(pc, ts)
+            self.read_bus(pc, ts)
         }
     }
 
@@ -602,18 +632,22 @@ impl Bus for BusView<'_> {
 impl BusView<'_> {
     #[inline(never)]
     fn read_byte_slow(&mut self, pc: u16, ts: u64) -> u8 {
-        self.read(pc, ts)
+        self.read_bus(pc, ts)
     }
 
     #[inline(never)]
     fn read_word_slow(&mut self, pc: u16, ts: u64) -> u16 {
-        u16::from_le_bytes([self.read(pc, ts), self.read(pc.wrapping_add(1), ts)])
+        u16::from_le_bytes([self.read_bus(pc, ts), self.read_bus(pc.wrapping_add(1), ts)])
     }
 
     #[inline(never)]
     fn write_device(&mut self, addr: u16, value: u8, ts: u64) {
         self.poll_devices = true;
         self.catch_up();
+        #[cfg(feature = "registers")]
+        if let Some(address) = register_address(addr) {
+            crate::registers::write(address, value);
+        }
         match addr {
             0x2000..=0x3fff => self.ppu.write(addr, value, self.dots(ts), self.cart),
             0x4014 => *self.oam_dma = Some(value),
@@ -1121,6 +1155,96 @@ mod tests {
             assert_eq!(fast.ppu_frame(), slow.ppu_frame());
             assert!(fast.snapshot() == slow.snapshot());
         }
+    }
+
+    #[cfg(feature = "registers")]
+    #[test]
+    fn registers_include_dummy_reads_and_both_rmw_writes() {
+        let mut rom = cnrom_rom();
+        let code = [
+            0xa9, 0xa5, // LDA #$a5
+            0x8d, 0xff, 0x3f, // STA $3fff (PPUDATA)
+            0xa2, 1, // LDX #1
+            0xbd, 0xff, 0x3f, // LDA $3fff,X (dummy $3f00, then $4000)
+            0xee, 0, 0x40, // INC $4000 (open bus $40, then writes $40 and $41)
+            0x4c, 13, 0x80, // JMP $800d
+        ];
+        rom.prg[..code.len()].copy_from_slice(&code);
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        let mut machine = Machine::new(&rom).unwrap();
+        let (_, rows) = crate::registers::capture(|| machine.run_frame());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[&0x2007].writes.seen_one, 0xa5);
+        assert_eq!(rows[&0x2000].reads.count, 1);
+        assert_eq!(rows[&0x2000].reads.seen_one, 0xa5);
+        let apu = &rows[&0x4000];
+        assert_eq!(apu.reads.count, 2);
+        assert_eq!(apu.reads.seen_one, 0xa5 | 0x40);
+        assert_eq!(apu.writes.count, 2);
+        assert_eq!(apu.writes.seen_one, 0x41);
+        assert_eq!(apu.writes.seen_zero, !0x40);
+    }
+
+    #[cfg(feature = "registers")]
+    #[test]
+    fn registers_exclude_instruction_bytes_and_non_device_addresses() {
+        let mut machine = Machine::new(&cnrom_rom()).unwrap();
+        let (_, rows) = crate::registers::capture(|| {
+            let mut bus = machine.bus();
+            bus.opcode(0x2000, 0);
+            bus.operand_byte(0x2001, 0);
+            bus.operand_word(0x4016, 0);
+            for addr in [0x1fff, 0x4018, 0x5000, 0x8000] {
+                bus.read(addr, 0);
+                bus.write(addr, 0, 0);
+            }
+            bus.write(0x4017, 0x40, 0);
+            bus.read(0x4017, 0);
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[&0x4017].writes.count, 1);
+        assert_eq!(rows[&0x4017].reads.count, 1);
+        assert_eq!(machine.ports.readbit, [1, 2]); // Fetch side effects still happen.
+    }
+
+    #[cfg(feature = "registers")]
+    #[test]
+    fn registers_count_oam_dma_from_ram_and_device_pages() {
+        let mut machine = Machine::new(&cnrom_rom()).unwrap();
+        machine.ram[..256].fill(0x55);
+        machine.ram[255] = 0xaa;
+        let mut normal = machine.clone();
+        normal.bus().run_oam_dma::<true>(0, 0);
+        let (_, rows) = crate::registers::capture(|| machine.bus().run_oam_dma::<true>(0, 0));
+        assert!(machine.snapshot() == normal.snapshot());
+        assert_eq!(rows.len(), 1);
+        let writes = &rows[&0x2004].writes;
+        assert_eq!(writes.count, 256);
+        assert_eq!((writes.seen_zero, writes.seen_one), (0xff, 0xff));
+
+        let (_, rows) = crate::registers::capture(|| machine.bus().run_oam_dma::<true>(0x40, 512));
+        assert_eq!(rows.len(), 25);
+        assert_eq!(rows[&0x2004].writes.count, 256);
+        for addr in 0x4000..=0x4017 {
+            assert_eq!(rows[&addr].reads.count, 1);
+        }
+    }
+
+    #[cfg(feature = "registers")]
+    #[test]
+    fn registers_count_every_status_poll_like_single_steps() {
+        let mut rom = cnrom_rom();
+        rom.prg[..5].copy_from_slice(&[0x2c, 2, 0x20, 0x10, 0xfb]); // BIT $2002; BPL
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        let mut machine = Machine::new(&rom).unwrap();
+        let mut slow = machine.clone();
+        let mut normal = machine.clone();
+        normal.run_frame();
+        let (_, rows) = crate::registers::capture(|| machine.run_frame());
+        let (_, expected) = crate::registers::capture(|| slow.run::<false>());
+        assert!(machine.snapshot() == normal.snapshot());
+        assert!(expected[&0x2002].reads.count > 1000);
+        assert_eq!(rows[&0x2002].reads.count, expected[&0x2002].reads.count);
     }
 
     #[test]

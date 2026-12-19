@@ -1,6 +1,9 @@
 use native_retroflux_nes::Core;
-use retroflux_sdk::Content;
+use retroflux_audio::AudioRecorder;
+use retroflux_core::{AvInfo, AvSink};
+use retroflux_sdk::{Content, NativeSession};
 use retroflux_test_host::TestHost;
+use retroflux_video::FrameRecorder;
 
 /// Build a minimal NROM image whose reset code writes a palette entry, enables
 /// background + sprites, and spins. NMI/IRQ vector to an RTI.
@@ -56,6 +59,43 @@ fn runs_frames_with_ntsc_geometry_and_audio() {
     // ~798.67 samples per frame; 10 frames must be near 7987, not a fixed 8000.
     let n = host.audio.samples().len();
     assert!((7980..=7995).contains(&n), "audio samples {n}");
+}
+
+#[test]
+fn rejected_live_geometry_keeps_the_previous_mode_until_another_request() {
+    struct FixedHeight(usize);
+    impl AvSink for FixedHeight {
+        fn configure(&mut self, info: AvInfo) -> bool {
+            self.0 += 1;
+            info.geometry.height == 224
+        }
+    }
+
+    let rom = tiny_rom();
+    let session = NativeSession::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let mut host = TestHost::from_session(
+        session,
+        FrameRecorder::default(),
+        AudioRecorder::default(),
+        FixedHeight(0),
+    );
+    host.run_frames(3).unwrap();
+    let original = host.session().av_info();
+    host.session()
+        .set_option("retroflux_nes_overscan", "full")
+        .unwrap();
+    host.run_frames(2).unwrap();
+    assert_eq!(host.av.0, 2, "do not retry rejected modes every frame");
+    assert_eq!(host.session().av_info(), original);
+    assert_eq!(host.video.last_frame().unwrap().height, 224);
+    host.session()
+        .set_option("retroflux_nes_aspect", "square")
+        .unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!(
+        host.session().av_info().geometry.aspect_ratio,
+        Some(256.0 / 224.0)
+    );
 }
 
 #[test]

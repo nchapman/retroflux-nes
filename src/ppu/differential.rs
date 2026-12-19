@@ -237,6 +237,90 @@ fn sprite_selection_matches_ordered_oam_scan() {
 }
 
 #[test]
+fn unlimited_sprites_show_the_last_oam_entry_without_changing_priority_or_overflow() {
+    let mut cart = tests::cart();
+    cart.ppu_write(0, 0xff);
+    let mut p = Ppu::power();
+    p.pal[0x11] = 1;
+    p.pal[0x15] = 2;
+    p.pal[0x19] = 3;
+    // First eight overlap at x=8; the ninth overlaps them and the last
+    // sprite. The last four pixels can come only from sprite 63.
+    let mut oam = [255; 256];
+    for entry in oam[..32].as_chunks_mut::<4>().0 {
+        *entry = [0, 0, 0, 8];
+    }
+    oam[32..36].copy_from_slice(&[0, 0, 1, 12]);
+    oam[252..].copy_from_slice(&[0, 0, 2, 16]);
+    p.transfer_oam(&oam);
+    for unlimited in [false, true, false] {
+        p.configure_video(HEIGHT, &Palette::Reference, unlimited);
+        p.status = 0;
+        p.fetch_sprites(0, &cart);
+        p.build_sprite_line();
+        assert_eq!(p.status, 0x20);
+        assert_eq!((p.raster.sphitx, p.raster.sphitdata), (8, 0xff));
+        assert_eq!(p.raster.sprline[8..16], [1; 8]);
+        assert_eq!(
+            p.raster.sprline[16..20],
+            [if unlimited { 2 } else { NO_SPRITE }; 4]
+        );
+        assert_eq!(
+            p.raster.sprline[20..24],
+            [if unlimited { 3 } else { NO_SPRITE }; 4]
+        );
+    }
+}
+
+#[test]
+fn changing_crop_or_palette_recolors_unchanged_rows() {
+    let mut p = Ppu::power();
+    for (y, row) in p.pixels.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+        row.fill((y % 64) as u8);
+    }
+    p.convert();
+    let cropped = p.frame.clone();
+    p.rgb_valid = true;
+    p.unchanged.fill(true);
+    p.configure_video(LINES, &Palette::Reference, false);
+    p.convert();
+    assert_eq!(p.frame.len(), WIDTH * LINES);
+    assert_eq!(&p.frame[CROP * WIDTH..(CROP + HEIGHT) * WIDTH], cropped);
+    assert_eq!(p.frame[0], PALETTE[0]);
+    assert_eq!(p.frame[WIDTH * LINES - 1], PALETTE[47]);
+
+    let custom = Palette::Custom(Box::new([0x205080; 64]));
+    p.emph_lines[2] = 3;
+    p.rgb_valid = true;
+    p.unchanged.fill(true);
+    p.configure_video(LINES, &custom, false);
+    p.convert();
+    assert_eq!(p.frame[WIDTH], 0x205080);
+    assert_eq!(p.frame[2 * WIDTH], emph(0x205080, 3));
+    p.emph_lines[2] = 0;
+    p.configure_video(HEIGHT, &Palette::Reference, false);
+    p.convert();
+    assert_eq!(p.frame, cropped);
+}
+
+#[test]
+fn color_presets_scale_chroma_and_keep_grays_neutral() {
+    let mut p = Ppu::power();
+    // Reference index 1 is (36, 24, 142), with rounded luma 41.
+    p.pixels[CROP * WIDTH] = 1;
+    for (preset, expected) in [
+        (Palette::Vivid, 0x2314a7),
+        (Palette::Soft, 0x261d74),
+        (Palette::Grayscale, 0x292929),
+    ] {
+        p.configure_video(HEIGHT, &preset, false);
+        p.convert();
+        assert_eq!(p.frame[0], expected);
+        assert_eq!(p.frame[1], PALETTE[0]);
+    }
+}
+
+#[test]
 fn conversion_matches_channel_scaling_for_all_emphasis_and_pixel_bytes() {
     let mut p = Ppu::power();
     for y in 0..LINES {

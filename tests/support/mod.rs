@@ -1,6 +1,8 @@
 //! Helpers shared by the integration tests: per-test directories and the
 //! libretro export build.
 
+pub mod parity;
+
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::{Path, PathBuf};
 use std::process::Command;

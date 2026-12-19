@@ -238,7 +238,15 @@ impl Machine {
         }
     }
 
-    /// The cropped XRGB8888 image from the most recent frame.
+    pub(crate) fn configure_video(&mut self, settings: &crate::options::Settings) {
+        self.ppu.configure_video(
+            settings.display.height(),
+            &settings.palette,
+            settings.unlimited,
+        );
+    }
+
+    /// The XRGB8888 image from the most recent frame.
     pub fn ppu_frame(&self) -> &[u32] {
         &self.ppu.frame
     }

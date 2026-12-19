@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod machine;
+mod options;
 mod snapshot;
 
 pub mod apu;
@@ -21,15 +22,12 @@ pub mod tables;
 pub use machine::{HEIGHT, WIDTH};
 pub use snapshot::SnapshotError;
 
-use machine::{FPS, Machine, SAMPLE_RATE};
+use machine::Machine;
+use options::{Display, Settings};
 use retroflux_sdk::{
-    AvInfo, Content, Control, CoreError, CoreInfo, Device, Emulator, FrameContext, Geometry,
-    InputDescriptor, Region, Step,
+    AvInfo, Content, CoreError, CoreInfo, CoreOption, Emulator, FrameContext, InputDescriptor,
+    OptionMetadata, Region, Step,
 };
-
-/// Aspect ratio measured on the pinned core: 8:7 pixel aspect on 256x224,
-/// computed in double precision then narrowed like the reference.
-const ASPECT: f32 = ((WIDTH as f64 * (8.0 / 7.0)) / HEIGHT as f64) as f32;
 
 /// The NES core: one deterministic machine behind the SDK.
 pub struct Core {
@@ -38,6 +36,36 @@ pub struct Core {
     rom: rom::Rom,
     /// Snapshot size for the loaded content.
     state_bytes: usize,
+    settings: Settings,
+    // The host may reject a live AV change. Keep presenting the accepted mode.
+    display: Display,
+    options_pending: bool,
+}
+
+impl Core {
+    // Frontends may send every option in one batch. Rebuild presentation
+    // tables just once, before emitting any pixels in the new mode.
+    fn apply_options(&mut self, frame: &mut FrameContext<'_>) {
+        if self.settings.display != self.display {
+            if frame.configure(self.settings.display.av_info()) {
+                self.display = self.settings.display;
+            } else {
+                self.settings.display = self.display;
+                frame.message(
+                    "Video mode rejected. Reload the cartridge to apply it.",
+                    180,
+                );
+            }
+        }
+        if std::mem::take(&mut self.settings.palette_warning) {
+            frame.message(
+                "Cannot read custom NES palette. Using the reference palette.",
+                180,
+            );
+        }
+        self.machine.configure_video(&self.settings);
+        self.options_pending = false;
+    }
 }
 
 impl Emulator for Core {
@@ -48,106 +76,44 @@ impl Emulator for Core {
         supports_no_content: false,
     };
 
-    const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &[
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 0,
-            },
-            description: "A",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 1,
-            },
-            description: "B",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 2,
-            },
-            description: "Select",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 3,
-            },
-            description: "Start",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 4,
-            },
-            description: "Up",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 5,
-            },
-            description: "Down",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 6,
-            },
-            description: "Left",
-        },
-        InputDescriptor {
-            port: 0,
-            control: Control {
-                device: Device::Joypad,
-                index: 0,
-                id: 7,
-            },
-            description: "Right",
-        },
-    ];
+    const INPUT_DESCRIPTORS: &'static [InputDescriptor] = options::INPUTS;
+    const OPTIONS: &'static [CoreOption] = options::OPTIONS;
+    const OPTION_METADATA: &'static [OptionMetadata] = options::METADATA;
 
     fn load(content: Content<'_>) -> Result<Self, CoreError> {
+        Self::load_configured(content, &[])
+    }
+
+    fn load_configured(content: Content<'_>, options: &[(&str, &str)]) -> Result<Self, CoreError> {
         let bytes = match content {
             Content::Bytes(b) => b,
             Content::None => return Err("the NES core requires a cartridge".into()),
         };
         let rom = rom::parse(bytes)?;
         let machine = Machine::new(&rom)?;
+        let mut settings = Settings::default();
+        for &(key, value) in options {
+            settings.set(key, value)?;
+        }
         let state_bytes = machine.snapshot().len();
         Ok(Self {
             machine,
             rom,
             state_bytes,
+            display: settings.display,
+            options_pending: true,
+            settings,
         })
     }
 
     fn av_info(&self) -> AvInfo {
-        AvInfo {
-            geometry: Geometry {
-                width: WIDTH as u32,
-                height: HEIGHT as u32,
-                aspect_ratio: Some(ASPECT),
-            },
-            frames_per_second: FPS,
-            sample_rate_hz: SAMPLE_RATE as f64,
-        }
+        self.display.av_info()
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<(), CoreError> {
+        self.settings.set(key, value)?;
+        self.options_pending = true;
+        Ok(())
     }
 
     fn region(&self) -> Region {
@@ -155,7 +121,10 @@ impl Emulator for Core {
     }
 
     fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
-        let pads = [frame.joypad(0), frame.joypad(1)];
+        if self.options_pending {
+            self.apply_options(frame);
+        }
+        let pads = [0, 1].map(|port| self.settings.pad(frame.joypad(port)));
         // The host owns the battery: its bytes go in before the frame and come
         // back out after it, so a save restored between frames takes effect at
         // once and a snapshot restore never rolls them back.
@@ -167,7 +136,12 @@ impl Emulator for Core {
         for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram()) {
             cell.set(*byte);
         }
-        frame.present_xrgb8888(self.machine.ppu_frame(), WIDTH as u32, HEIGHT as u32, WIDTH)?;
+        frame.present_xrgb8888(
+            self.machine.ppu_frame(),
+            WIDTH as u32,
+            self.display.height() as u32,
+            WIDTH,
+        )?;
         frame.write_audio(&self.machine.samples)?;
         Ok(Step::Continue)
     }
@@ -198,6 +172,7 @@ impl Emulator for Core {
     fn unserialize(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         let mut fresh = Machine::new(&self.rom)?;
         fresh.restore(bytes)?;
+        self.options_pending = true;
         self.machine = fresh;
         Ok(())
     }

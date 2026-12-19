@@ -29,6 +29,36 @@ With the Retroflux frontend on PATH, try the debug build (Linux: use `.so`):
 retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --frames 60 game.nes
 ```
 
+## Core options
+
+Use the frontend's core options menu or pass these keys to the SDK's
+`NativeSession::load_with_options` and `set_option`. The defaults match the
+frozen NTSC routes. Settings belong to the host: reset and save-state
+restore don't change them.
+
+| Setting | Default | Other values |
+|---|---|---|
+| `retroflux_nes_palette` | `reference` | `vivid`, `soft`, `grayscale`, `custom` |
+| `retroflux_nes_overscan` | `cropped` (256×224) | `full` (256×240) |
+| `retroflux_nes_aspect` | `reference` (8:7 pixels) | `4:3` display, `square` pixels |
+| `retroflux_nes_sprite_limit` | `hardware` (8 per line) | `unlimited` (up to 64) |
+| `retroflux_nes_opposing_directions` | `allowed` | `neutral` |
+
+Changes apply on the next frame. If the frontend rejects a live video mode
+change, reload the cartridge with the new settings. Cropping hides eight
+lines each at the top and bottom. Unlimited sprites can reduce flicker but
+may expose graphics a game intended to hide; the hardware overflow flag
+still fires. Neutral cancels each conflicting axis independently for both
+players. Leave opposing directions allowed for movie playback.
+
+For a custom palette, set `RETROFLUX_NES_PALETTE` to the path of a raw
+192-byte file (64 red, green, blue triples in NES index order) before
+starting the frontend, then choose `custom`. An unreadable file or wrong
+length falls back to the reference palette. Switch away and back to reload
+an edited file.
+
+## Development
+
 Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.
 Copy `retroflux.local.example.toml` to `retroflux.local.toml` for private paths.
 Keep binaries, firmware, content, saves, recordings and credentials private.

@@ -15,18 +15,19 @@ mod rows;
 pub(crate) use rows::Rows;
 
 use crate::board::Cartridge;
+use crate::options::Palette;
 use crate::snapshot::snapshot_record;
 use crate::tables::{EMPHASIS, PALETTE};
 
 /// Visible output width.
 pub const WIDTH: usize = 256;
-/// Visible output height after the 8-row top and bottom overscan crop.
+/// Default height after the 8-row top and bottom overscan crop.
 pub const HEIGHT: usize = 224;
 const CROP: usize = 8;
 const DOTS_PER_LINE: u32 = 341;
 const FRAME_DOTS: u32 = 89_342;
 /// Scanlines drawn per frame.
-const LINES: usize = 240;
+pub(crate) const LINES: usize = 240;
 
 // Frame dot thresholds; the frame origin is the start of vblank.
 /// $2002 bit 7 is set.
@@ -107,7 +108,11 @@ pub struct Ppu {
     /// NMI requested by enabling it during vblank; the reference takes it one
     /// instruction later than a vblank-start NMI.
     pub nmi_delayed: bool,
-    /// Rendered cropped XRGB8888 image of the last frame.
+    // Output preferences and scratch data, not serialized machine state.
+    colors: Option<Box<[[u32; 64]; 8]>>,
+    unlimited: bool,
+    extra_sprites: Vec<(u8, u8, u8, u8)>,
+    /// Rendered XRGB8888 image of the last frame.
     pub frame: Vec<u32>,
     /// Scanline image: `LINES` rows of 256 resolved palette indices.
     pixels: Vec<u8>,
@@ -235,6 +240,9 @@ impl Ppu {
             drawn: false,
             nmi_edge: false,
             nmi_delayed: false,
+            colors: None,
+            unlimited: false,
+            extra_sprites: Vec::new(),
             frame: vec![0; WIDTH * HEIGHT],
             pixels: vec![0; 256 * LINES],
             emph_lines: [0; LINES],
@@ -260,6 +268,13 @@ impl Ppu {
                 sphitdata: 0,
             },
         }
+    }
+
+    pub(crate) fn configure_video(&mut self, height: usize, palette: &Palette, unlimited: bool) {
+        self.frame.resize(WIDTH * height, 0);
+        self.colors = palette.colors();
+        self.rgb_valid = false;
+        self.unlimited = unlimited;
     }
 
     /// Reset state (register file only; memory persists as on the reference).
@@ -462,6 +477,7 @@ impl Ppu {
             self.refresh_addr = self.temp_addr;
         }
         self.raster.numsprites = 0;
+        self.extra_sprites.clear();
         self.raster.spork = false;
         self.arm(ADDR_RELOAD as i32);
     }
@@ -506,7 +522,8 @@ impl Ppu {
     fn end_frame(&mut self, cart: &mut Cartridge) {
         if self.ppudead != 0 {
             // Warm-up: the reference fills the whole image with the plain backdrop colour.
-            self.frame.fill(PALETTE[0]);
+            self.frame
+                .fill(self.colors.as_deref().unwrap_or(&COLORS)[0][0]);
             self.ppudead -= 1;
         } else {
             self.convert();
@@ -649,21 +666,27 @@ impl Ppu {
     }
 
     fn convert(&mut self) {
+        let colors = self.colors.as_deref().unwrap_or(&COLORS);
+        let crop = if self.frame.len() == WIDTH * HEIGHT {
+            CROP
+        } else {
+            0
+        };
         for (y, dst) in self
             .frame
             .as_chunks_mut::<WIDTH>()
             .0
             .iter_mut()
-            .take(HEIGHT)
+            .take(LINES)
             .enumerate()
         {
-            let sy = y + CROP;
+            let sy = y + crop;
             if self.rgb_valid && self.unchanged[sy] {
                 continue;
             }
-            let palette = &COLORS[usize::from(self.emph_lines[sy] & 7)];
+            let palette = &colors[usize::from(self.emph_lines[sy] & 7)];
             let src = &self.pixels[sy * WIDTH..][..WIDTH];
-            if self.emph_lines[sy] == 0 {
+            if self.colors.is_none() && self.emph_lines[sy] == 0 {
                 for (out, &[a, b]) in dst
                     .as_chunks_mut::<2>()
                     .0
@@ -823,9 +846,11 @@ impl Ppu {
         }
     }
 
-    /// Evaluate OAM for scanline `n` (displayed on line `n + 1`) and fetch up to eight sprites.
+    /// Evaluate OAM for scanline `n` (displayed on line `n + 1`). Keep the
+    /// hardware overflow flag and first eight fetches even in unlimited mode.
     fn fetch_sprites(&mut self, n: usize, cart: &Cartridge) {
         self.raster.numsprites = 0;
+        self.extra_sprites.clear();
         self.raster.blurp = false;
         let h = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
         let vofs = u32::from(self.ctrl & 8 & (((self.ctrl & 0x20) ^ 0x20) >> 2)) << 9;
@@ -849,7 +874,9 @@ impl Ppu {
         while hits != 0 {
             if self.raster.numsprites == 8 {
                 self.status |= 0x20;
-                return;
+                if !self.unlimited {
+                    return;
+                }
             }
             let i = hits.trailing_zeros() as usize;
             hits &= hits - 1;
@@ -857,8 +884,12 @@ impl Ppu {
             self.raster.blurp |= i == 0;
             let row = self.sprite_row(tile, attr, n as u32 - u32::from(y), vofs) as u16;
             let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
-            self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
-            self.raster.numsprites += 1;
+            if self.raster.numsprites < 8 {
+                self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
+                self.raster.numsprites += 1;
+            } else {
+                self.extra_sprites.push((lo, hi, attr, x));
+            }
         }
     }
 
@@ -886,6 +917,12 @@ impl Ppu {
             return;
         }
         self.raster.sprline = [NO_SPRITE; 256];
+        // Later OAM entries are always behind the hardware sprites and
+        // cannot contribute to sprite-zero hits.
+        for i in (0..self.extra_sprites.len()).rev() {
+            let (lo, hi, attr, x) = self.extra_sprites[i];
+            self.draw_sprite_pixels(lo, hi, attr, x);
+        }
         for n in (0..self.raster.numsprites).rev() {
             let (ca0, ca1, attr, x) = self.raster.sprbuf[n];
             let opaque = ca0 | ca1;
@@ -1172,6 +1209,29 @@ static COLORS: [[u32; 64]; 8] = {
     }
     colors
 };
+
+impl Palette {
+    // Leave the precomputed pair lookup available to the reference path.
+    fn colors(&self) -> Option<Box<[[u32; 64]; 8]>> {
+        match self {
+            Self::Reference => None,
+            Self::Custom(base) => Some(Box::new(std::array::from_fn(|e| {
+                base.map(|rgb| emph(rgb, e))
+            }))),
+            Self::Vivid => Some(Box::new(COLORS.map(|row| row.map(|c| saturate(c, 5))))),
+            Self::Soft => Some(Box::new(COLORS.map(|row| row.map(|c| saturate(c, 3))))),
+            Self::Grayscale => Some(Box::new(COLORS.map(|row| row.map(|c| saturate(c, 0))))),
+        }
+    }
+}
+
+// Scale chroma in quarters around the luma of each emphasized color.
+fn saturate(rgb: u32, quarters: i32) -> u32 {
+    let [_, r, g, b] = rgb.to_be_bytes().map(i32::from);
+    let luma = (77 * r + 150 * g + 29 * b + 128) >> 8;
+    let channel = |c: i32| (luma + (c - luma) * quarters / 4).clamp(0, 255) as u8;
+    u32::from_be_bytes([0, channel(r), channel(g), channel(b)])
+}
 
 const fn emph(rgb: u32, e: usize) -> u32 {
     let mut out = 0u32;

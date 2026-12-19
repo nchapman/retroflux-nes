@@ -5,8 +5,9 @@ in release mode, then check the pins and replay **before** timing. A benchmark
 by itself does not detect missing frames, incorrect audio or idle input.
 
 ```sh
-cargo build --locked --release --workspace
-mise run lab -- --local retroflux.local.toml doctor
+mise run build:export
+mise run doctor
+mkdir -p .retroflux/bench
 mise run lab -- --local retroflux.local.toml verify --json > .retroflux/bench/verify.json
 ```
 

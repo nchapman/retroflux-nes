@@ -1,9 +1,9 @@
 # retroflux-nes
 
-An NES emulator matching the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
+An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
 `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/e80aacb6fea08b72042d3a9702f03b9db8f9b959/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/5d6e7f2be989b924834b4b35845e7ab20bca9784/CORE_SDK.md),
 and `libretro/` exports the same implementation; `tests/parity.rs` runs both
 side by side. No ROM or reference is required for `mise run check`.
 
@@ -14,6 +14,8 @@ Install mise and a C compiler/linker (on Linux also install `pkg-config`,
 mise trust
 mise install
 mise run check
+mise run doctor:public
+mise run build:export
 ```
 
 Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
@@ -21,13 +23,44 @@ builds the pinned release with Cargo and caches it across projects. No global
 install or sibling checkout is needed. For a trusted development build, set
 `RETROFLUX_LAB` to its executable path.
 
-The first check resolves dependencies. Commit the resulting `Cargo.lock`.
+CI runs the three ROM-free gates above. `check` includes synthetic native/export
+parity tests. `doctor:public` checks project metadata and public pins, not
+private files or emulator behavior. `build:export` builds the locked release
+workspace. Keep `Cargo.lock` committed.
 `mise run lint:complexity` and `mise run lint:strict` are advisory reviews.
 With the Retroflux frontend on PATH, try the debug build (Linux: use `.so`):
 
 ```sh
 retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --frames 60 game.nes
 ```
+
+## Release preflight
+
+Use the pinned Lab (unset `RETROFLUX_LAB`). Copy `retroflux.local.example.toml`
+to `retroflux.local.toml` if missing. Check **existing** configurations too:
+`paths.candidate` must point to `target/release/libretroflux_nes_libretro.dylib`
+(`.so` on Linux), not a stale debug build. Lab uses the configured path; the
+build does not rewrite it. Supply the trusted pinned reference and restore the
+[private frozen workspaces](suites/gameplay/README.md#replay-offline).
+
+```sh
+mise run release:check
+```
+
+This runs `check`, `doctor:public`, then `verify:full` in order. It does not
+publish. For diagnosis, run these separately:
+
+- `mise run build:export` then `mise run doctor` checks local acceptance inputs.
+- `mise run verify` builds and compares all 50 NTSC routes and 7 TAS movies.
+- `mise run verify:tas` builds and compares just the 7 movies.
+- `mise run verify:full` builds, runs the local doctor, verifies acceptance,
+  then checks reset and state restore across both suites. No frozen cartridge
+  declares battery storage; save persistence has synthetic coverage only.
+
+Missing private inputs block release verification. Do not regenerate them or
+change pins. Record the revision, lock digests, counts and first difference;
+see the [replay commands](suites/gameplay/README.md#replay-offline) to isolate
+a case. For timing after correctness checks, see [bench](docs/PERFORMANCE.md).
 
 ## Core options
 
@@ -60,12 +93,10 @@ an edited file.
 ## Development
 
 Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.
-Copy `retroflux.local.example.toml` to `retroflux.local.toml` for private paths.
 Keep binaries, firmware, content, saves, recordings and credentials private.
 Loading a core runs native code; use only trusted libraries.
 See [gameplay verification](suites/gameplay/README.md) for project commands.
 
-`NOTICE-Retroflux` covers the Retroflux starter material, not your emulator.
-Choose and document a license for your work separately. Review dependencies,
-reference provenance and redistribution rights before copying or publishing
-anything. Both packages start with publishing disabled.
+Distribution is blocked pending an emulator license and review of dependencies,
+reference build provenance and redistribution rights. `NOTICE-Retroflux` covers
+only the Retroflux starter material. Cargo publishing is disabled.

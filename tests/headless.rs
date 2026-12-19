@@ -109,3 +109,20 @@ fn reset_returns_to_power_on_output() {
     let after = host.video.last_frame().unwrap().data.to_vec();
     assert_eq!(before, after);
 }
+
+#[test]
+fn core_writes_only_complete_snapshots() {
+    use retroflux_sdk::Emulator;
+
+    let rom = tiny_rom();
+    let mut core = Core::load(Content::Bytes(&rom)).unwrap();
+    let size = core.state_bytes();
+    for len in [0, size - 1, size + 1] {
+        let mut bytes = vec![0xaa; len];
+        assert!(core.serialize(&mut bytes).is_err(), "length {len}");
+        assert!(bytes.iter().all(|&byte| byte == 0xaa));
+    }
+    let mut bytes = vec![0; size];
+    core.serialize(&mut bytes).unwrap();
+    core.unserialize(&bytes).unwrap();
+}

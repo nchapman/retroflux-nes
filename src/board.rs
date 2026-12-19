@@ -2388,7 +2388,7 @@ mod tests {
     fn mmc5_prg_modes_lay_out_rom_and_work_ram_banks() {
         let mut cart = mmc5(16, 16, None);
         mmc5_writable(&mut cart);
-        // Mode 3: three 8 KiB registers, the last bank fixed at $E000.
+        // Mode 3: four 8 KiB banks. $5117 selects ROM only, initially the last bank.
         cart.cpu_write(0x5114, 0x83, 100);
         cart.cpu_write(0x5115, 0x82, 101);
         cart.cpu_write(0x5116, 0x05, 102);

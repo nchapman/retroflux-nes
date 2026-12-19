@@ -13,9 +13,8 @@ patches, input offsets or game-specific settings are required.
 | [ntsc](acceptance/ntsc.json) | 50 model playthroughs, 1,920 steps each | 96,000 | `super-mario-bros` |
 | [tas](acceptance/tas.json) | 7 imported TASVideos movies on 6 of those games | 211,776 | `donkey-kong` |
 
-These counts describe **reference self-replay**, not matches by the candidate.
-The starter only runs a synthetic no-content fixture. A cartridge rejection
-is expected until the first board is implemented. Both suites require video,
+These counts describe frozen coverage, not a pass by the current candidate.
+Both suites require video,
 audio, AV configuration and termination to match from cold power-on. A
 milestone documents observed gameplay; it does not replace comparison.
 
@@ -29,11 +28,18 @@ missing inputs in place. No model or credentials are needed for replay.
 
 ```sh
 mise run lab -- suite list
-mise run lab -- --local retroflux.local.toml doctor
+mise run build:export
+mise run doctor
 mise run lab -- --local retroflux.local.toml suite run --suite ntsc --case super-mario-bros
 mise run lab -- --local retroflux.local.toml suite run --suite tas --case mario-warpless
-mise run lab -- --local retroflux.local.toml verify
+mise run verify:full
 ```
+
+After verifying parity, use
+`mise run bench:suite -- --suite ntsc --trials 3` to time the candidate export.
+The pinned Lab measures speed only. With a trusted newer Lab selected via
+`RETROFLUX_LAB` that lists both flags in `suite bench --help`, append
+`--paired --verify-first` to require a match before timing both cores.
 
 To reproduce the reference check independently, set `core` to the trusted
 FCEUmm library. Check pins with `doctor` first. For a negative control, add

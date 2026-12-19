@@ -1,30 +1,21 @@
 [tools]
 rust = { version = "1.99.0", components = ["rustfmt", "clippy"] }
 
-# Bootstrap once, then require an up-to-date, committed lockfile.
-[tasks.lock]
-hide = true
-run = "test -f Cargo.lock || cargo generate-lockfile"
-
 [tasks.lab]
 description = "Run the pinned Retroflux Lab (build once, then reuse)"
 run = "sh tools/lab.sh"
 
 [tasks.build]
-depends = ["lock"]
 run = "cargo build --locked --workspace"
 
 [tasks.test]
-depends = ["lock"]
 run = "cargo test --locked --workspace"
 
 [tasks.lint]
-depends = ["lock"]
 description = "Require the shared emulator lints on all targets and features"
 run = "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings"
 
 [tasks."lint:complexity"]
-depends = ["lock"]
 description = "Review nesting, boolean parameters and large Rust source files"
 run = """
 CLIPPY_CONF_DIR="$PWD/tools/complexity" cargo clippy --locked --workspace --all-features --all-targets -- -W clippy::excessive_nesting -W clippy::fn_params_excessive_bools
@@ -32,7 +23,6 @@ find src tests libretro/src -name '*.rs' -exec wc -l {} + | awk '$1 > 1000 && $2
 """
 
 [tasks."lint:strict"]
-depends = ["lock"]
 description = "Audit production panic paths, stack arrays and lint exceptions"
 run = """
 cargo clippy --locked --workspace --all-features --lib -- -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::large_stack_arrays -W clippy::allow_attributes -W clippy::missing_panics_doc
@@ -56,4 +46,52 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
+]
+
+[tasks."build:export"]
+description = "Build the locked release workspace including the libretro export"
+run = "cargo build --release --locked --workspace"
+
+[tasks."bench:suite"]
+description = "Build and time one frozen suite; pass --suite NAME after --"
+depends = ["build:export"]
+run = "sh tools/lab.sh --local retroflux.local.toml suite bench"
+
+[tasks."doctor:public"]
+description = "Validate public Lab plans and pins without private inputs"
+run = "sh tools/lab.sh doctor --public"
+
+[tasks.doctor]
+description = "Preflight trusted local paths and frozen acceptance inputs"
+run = "sh tools/lab.sh --local retroflux.local.toml doctor --group acceptance"
+
+[tasks.verify]
+description = "Build the export and replay all frozen acceptance cases"
+run = [
+    { task = "build:export" },
+    "sh tools/lab.sh --local retroflux.local.toml verify",
+]
+
+[tasks."verify:full"]
+description = "Build, preflight, replay acceptance, then check reset and restore"
+run = [
+    { task = "build:export" },
+    { task = "doctor" },
+    "sh tools/lab.sh --local retroflux.local.toml verify",
+    "sh tools/lab.sh --local retroflux.local.toml suite transitions --group acceptance",
+]
+
+[tasks."verify:tas"]
+description = "Build the export and replay only the frozen TAS movies"
+run = [
+    { task = "build:export" },
+    "sh tools/lab.sh --local retroflux.local.toml suite run --suite tas",
+]
+
+[tasks."release:check"]
+description = "Run public and private release gates in order without publishing"
+run = [
+    { task = "check" },
+    { task = "doctor:public" },
+    { task = "verify:full" },
 ]

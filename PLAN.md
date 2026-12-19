@@ -18,7 +18,7 @@ AV settings and termination at every step.
   output on the pinned core before implementing them. Compare observations
   from small test cartridges; don't translate reference code. Prioritize the
   first observable difference, not internal resemblance to the reference.
-- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/e80aacb6fea08b72042d3a9702f03b9db8f9b959/docs/authoring-patterns.md)
+- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/5d6e7f2be989b924834b4b35845e7ab20bca9784/docs/authoring-patterns.md)
   for inspection, state codecs and conformance. Keep NES timing, mixing and
   mapping local. Introduce optional helpers only when their behavior fits.
 
@@ -92,14 +92,15 @@ boards are outside this milestone. No game-specific execution shortcuts.
 
 ## Verification loop
 
-Build the candidate at the configured path (`cargo build --release --locked
---workspace` for the current release setup). From the project root:
+Point the local candidate path at the [release export](README.md#release-preflight).
+From the project root:
 
 ```sh
-mise run lab -- --local retroflux.local.toml doctor
+mise run build:export
+mise run doctor
 mise run lab -- --local retroflux.local.toml suite run --suite ntsc --case super-mario-bros
 mise run lab -- --local retroflux.local.toml suite run --suite tas --case mario-warpless
-mise run lab -- --local retroflux.local.toml verify
+mise run verify:full
 ```
 
 Record the last match and first difference. Narrow it with an optional bounded

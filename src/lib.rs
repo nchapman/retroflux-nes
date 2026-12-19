@@ -163,9 +163,14 @@ impl Emulator for Core {
     }
 
     fn serialize(&self, bytes: &mut [u8]) -> Result<(), CoreError> {
-        for (dst, src) in bytes.iter_mut().zip(self.machine.snapshot()) {
-            *dst = src;
+        if bytes.len() != self.state_bytes {
+            return Err(SnapshotError::Length.into());
         }
+        let snapshot = self.machine.snapshot();
+        if snapshot.len() != self.state_bytes {
+            return Err(SnapshotError::Length.into());
+        }
+        bytes.copy_from_slice(&snapshot);
         Ok(())
     }
 

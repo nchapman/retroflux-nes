@@ -10,3 +10,15 @@
   50/50 short routes and 7/7 movies. Verify native/export agreement, reset,
   restore and persistence separately. Report only tested configurations
   and routes.
+
+## Next steps when accuracy work resumes
+
+**Paused with 50/50 NTSC routes and 7/7 TAS movies matching.**
+[Register coverage](docs/quality.md#inspect-register-accesses-during-frozen-gameplay)
+counted over 78 million OAMDATA (`$2004`) writes, including DMA, but no
+reads. Only 13 of 57 routes read PPUDATA (`$2007`).
+
+Start with an original program that writes known sprite bytes, selects an
+OAM address and reads them back with rendering disabled. Compare with
+pinned FCEUmm before testing reads during rendering. Follow up with
+buffered PPUDATA reads. Keep both acceptance suites intact.

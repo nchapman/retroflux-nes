@@ -191,13 +191,41 @@ impl Apu {
         apu
     }
 
-    /// Reset the sound registers to their power-on state, keeping the
-    /// cartridge's expansion sound as the reference's sound reset does.
+    /// Reset pulse, like the reference's sound reset: the frame counter, the
+    /// channel timers, length counters and enable flags, the noise shift
+    /// register, the DMC unit and the frame IRQ flag restart, while the
+    /// register bytes, envelope and sweep units, output positions, filter,
+    /// frame IRQ inhibit and the cartridge's expansion sound persist.
     pub fn reset(&mut self) {
-        *self = Self {
-            mmc5: std::mem::take(&mut self.mmc5),
-            ..Self::power()
-        };
+        let sqacc = (2048i64 << 17) / NESINCSIZE;
+        self.sqacc = [sqacc, sqacc];
+        self.freq = [0, 0];
+        self.length = [0, 0];
+        self.sq_enabled = 0;
+        self.sweep_on = [false, false];
+        self.tristep = 0;
+        self.tricount = 0;
+        self.tri_len = 0;
+        self.tri_mode = false;
+        self.noise_len = 0;
+        self.nreg = 0x4000;
+        self.dmc = 0;
+        self.tnd_enabled = 0;
+        self.dmc_format = 0;
+        self.dmc_acc = 1;
+        self.dmc_bits = 0;
+        self.dmc_shift = 0;
+        self.dmc_have_sample = false;
+        self.dmc_have_dma = false;
+        self.dmc_addr = 0;
+        self.dmc_size = 0;
+        self.dmc_addr_latch = 0;
+        self.dmc_size_latch = 0;
+        self.fhcnt = FHINC;
+        self.fcnt = 0;
+        self.acc = 0;
+        self.frame_irq = false;
+        self.schedule();
     }
 
     fn add_run(&mut self, start: u32, n: u32, value: i64) {
@@ -1184,15 +1212,43 @@ mod tests {
     }
 
     #[test]
-    fn apu_reset_keeps_the_cartridge_sound() {
+    fn apu_reset_restarts_the_registers_but_keeps_what_the_reference_keeps() {
         let mut apu = Apu::power();
         write(&mut apu, 0x4000, 0x8f);
+        write(&mut apu, 0x4015, 0x0f);
+        write(&mut apu, 0x4017, 0x40);
         apu.mmc5_write(0x00, 0x8f, 100);
         apu.mmc5_write(0x02, 0x07, 100);
         apu.mmc5_write(0x03, 0x00, 100);
         apu.mmc5_write(0x11, 0x40, 100);
+        apu.fhcnt = 123;
+        apu.fcnt = 4;
+        apu.frame_irq = true;
+        apu.dmc_irq = true;
+        apu.dmc_format = 0x03;
+        apu.dmc_addr = 0x1234;
+        apu.nreg = 0x123;
+        apu.offs = 20;
+        apu.acc1 = 99;
         apu.reset();
-        assert_eq!(apu.psg[0], 0, "the ordinary registers reset");
+        // Restart: the reference's sound reset.
+        assert_eq!(apu.psg[0], 0x8f, "register bytes persist, but:");
+        assert_eq!(apu.sq_enabled, 0);
+        assert_eq!(apu.tnd_enabled, 0);
+        assert_eq!(apu.fhcnt, FHINC);
+        assert_eq!(apu.fcnt, 0);
+        assert!(!apu.frame_irq);
+        assert_eq!(apu.dmc_format, 0);
+        assert_eq!(apu.dmc_addr, 0);
+        assert_eq!(apu.dmc_acc, 1);
+        assert_eq!(apu.nreg, 0x4000);
+        assert_eq!(apu.sqacc, [(2048i64 << 17) / NESINCSIZE; 2]);
+        // Persist: the frame IRQ inhibit (set above), the filter, the output
+        // position and the cartridge's expansion sound.
+        assert_eq!(apu.irq_frame_mode, 1);
+        assert!(apu.dmc_irq);
+        assert_eq!(apu.offs, 20);
+        assert_eq!(apu.acc1, 99);
         assert_eq!(apu.mmc5.env, [0x8f, 0]);
         assert_eq!(apu.mmc5.wl, [7, 0]);
         assert_eq!(apu.mmc5.running, 1, "the channel keeps running");

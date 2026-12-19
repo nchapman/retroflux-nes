@@ -659,6 +659,30 @@ impl Ppu {
         self.emph_lines[n] = self.mask >> 5;
     }
 
+    pub(crate) fn validate_snapshot(&self) -> crate::snapshot::Result<()> {
+        let r = &self.raster;
+        if self.dots != 0 || self.ppudead > 2 || self.kook > 1 || r.active || r.hook_pending {
+            return Err(crate::snapshot::SnapshotError::Value("PPU frame boundary"));
+        }
+        if self.vtoggle > 1
+            || self.x_offset > 7
+            || self.pal.iter().chain(&self.upal).any(|&v| v > 63)
+            || self.emph_lines.iter().any(|&v| v > 7)
+        {
+            return Err(crate::snapshot::SnapshotError::Value("PPU registers"));
+        }
+        if !(0..=FRAME_DOTS as i32).contains(&r.armed_at)
+            || !(0..=TILES).contains(&r.firsttile)
+            || r.pline > TILES as usize * 8
+            || !r.pline.is_multiple_of(8)
+            || r.numsprites > r.sprbuf.len()
+            || r.sphitx > NO_HIT
+        {
+            return Err(crate::snapshot::SnapshotError::Value("raster"));
+        }
+        Ok(())
+    }
+
     /// A snapshot contains neither the host image nor the OAM index.
     pub(crate) fn invalidate_caches(&mut self) {
         self.rgb_valid = false;

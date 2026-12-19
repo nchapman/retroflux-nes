@@ -129,6 +129,48 @@ fn cached_rows_match_fresh_fetches_across_scroll_ram_and_palette_changes() {
 }
 
 #[test]
+fn mmc5_cached_and_uncached_rows_follow_nametable_and_pattern_remaps() {
+    let mut bytes = vec![0; 16 + 0x4000 + 0x4000];
+    bytes[..7].copy_from_slice(b"NES\x1a\x01\x02\x50");
+    for (i, b) in bytes[16 + 0x4000..].iter_mut().enumerate() {
+        *b = (i ^ (i >> 4) ^ (i >> 10)) as u8;
+    }
+    let mut cart = Cartridge::new(&crate::rom::parse(&bytes).unwrap()).unwrap();
+    let mut p = Ppu::power();
+    p.mask = 0x0a;
+    p.pal = std::array::from_fn(|i| i as u8);
+    p.vram[0x400..].fill(3);
+    cart.cpu_write(0x5c00, 7, 0);
+    cart.cpu_write(0x5106, 8, 0);
+    for (addr, value) in [
+        (0x5105, 0x44), // VRAM 0/1: cacheable
+        (0x5120, 1),    // sprite set for 8x8 backgrounds
+        (0x5128, 5),    // background set
+        (0x5105, 0x55), // remap to VRAM 1
+        (0x5105, 0xaa), // ExRAM and fill must bypass cached VRAM
+        (0x5105, 0xff),
+        (0x5105, 0x44),
+        (0x5120, 9),
+    ] {
+        cart.cpu_write(addr, value, 0);
+        for ctrl in [0, 0x20] {
+            p.arm(0);
+            p.ctrl = ctrl;
+            p.refresh_addr = 31;
+            let mut exact = p.clone();
+            scalar_span(&mut exact, 0, TILES, &cart);
+            p.finish_background(&mut cart);
+            assert_eq!(
+                p.raster.bg, exact.raster.bg,
+                "{addr:04x}={value} ctrl={ctrl}"
+            );
+            assert_eq!(p.raster.pshift, exact.raster.pshift);
+            assert_eq!(p.raster.atlatch, exact.raster.atlatch);
+        }
+    }
+}
+
+#[test]
 fn full_row_fetches_match_scalar_shifters_for_every_horizontal_start() {
     let mut cart = patterned_cart();
     let mut p = Ppu::power();

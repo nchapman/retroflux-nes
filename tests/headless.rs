@@ -126,3 +126,85 @@ fn core_writes_only_complete_snapshots() {
     core.serialize(&mut bytes).unwrap();
     core.unserialize(&bytes).unwrap();
 }
+
+#[test]
+fn mmc5_open_slots_keep_the_sdk_state_size_and_round_trip() {
+    let mut rom = tiny_rom();
+    rom[6] = 0x50;
+    rom[7] = 8;
+    // Execute in the last 8 KiB. Select absent RAM in all four other slots.
+    let code = [
+        0xa9, 4, 0x8d, 0x13, 0x51, 0x8d, 0x14, 0x51, 0x8d, 0x15, 0x51, 0x8d, 0x16, 0x51, 0x4c,
+        0x0e, 0xe0,
+    ];
+    rom[16 + 0x2000..][..code.len()].copy_from_slice(&code);
+    rom[16 + 0x3ffc..][..2].copy_from_slice(&0xe000u16.to_le_bytes());
+    // $6000 either starts open or loses its backing on the first write.
+    for shift in [0, 7] {
+        rom[10] = shift;
+        let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+        let initial = host.capture_state().unwrap();
+        host.run_frames(1).unwrap();
+        let open = host.capture_state().unwrap();
+        assert_eq!(open.len(), initial.len());
+        host.restore_state(&initial).unwrap();
+        host.restore_state(&open).unwrap();
+        assert_eq!(host.capture_state().unwrap(), open);
+        let mut bad = open;
+        *bad.last_mut().unwrap() = 1;
+        assert!(host.restore_state(&bad).is_err());
+    }
+}
+
+#[test]
+fn failed_restore_leaves_live_ram_and_the_entire_core_record_untouched() {
+    use retroflux_sdk::Emulator;
+
+    let mut rom = tiny_rom();
+    rom[6] |= 2; // battery
+    rom[16..21].copy_from_slice(&[0xe6, 0x10, 0x4c, 2, 0x80]);
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    host.run_frames(2).unwrap();
+    let live = host.capture_state().unwrap();
+    let mut core = Core::load(Content::Bytes(&rom)).unwrap();
+    let mut bad = vec![0; core.state_bytes()];
+    core.serialize(&mut bad).unwrap();
+    core.unserialize(&live).unwrap();
+    let ram = core.system_ram().to_vec();
+    assert_eq!(ram[0x10], 0);
+    *bad.last_mut().unwrap() = 2; // last flag, after RAM and cartridge data
+    for len in [0, 16, bad.len() / 2, bad.len() - 1, bad.len()] {
+        assert!(core.unserialize(&bad[..len]).is_err());
+        assert_eq!(core.system_ram(), ram);
+        let mut after = vec![0; live.len()];
+        core.serialize(&mut after).unwrap();
+        assert!(after == live);
+    }
+}
+
+#[test]
+fn mmc1_host_battery_replaces_only_the_saved_bank_after_restore() {
+    let mut rom = tiny_rom();
+    rom[6] = 0x12; // MMC1 with battery
+    rom[7] = 8;
+    rom[10] = 0x77; // 8 KiB volatile, then 8 KiB battery
+    let mut code = vec![0xa9, 0x37, 0x8d, 0, 0x60]; // STA $6000, volatile
+    for bank in [8, 0] {
+        for bit in 0..5 {
+            code.extend([0xa9, (bank >> bit) & 1, 0x8d, 0, 0xa0]); // CHR bank 0 selects WRAM
+        }
+        code.extend([0xad, 0, 0x60, 0x85, bank >> 3]); // bank 0 -> $00, bank 1 -> $01
+    }
+    code.extend([0x4c, 5, 0x80]); // repeat reads without rewriting volatile RAM
+    rom[16..][..code.len()].copy_from_slice(&code);
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    host.restore_save_ram(&vec![0xaa; 8192]).unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!(&host.session().system_ram()[..2], &[0x37, 0xaa]);
+    let saved = host.capture_state().unwrap();
+    host.restore_save_ram(&vec![0x55; 8192]).unwrap();
+    host.restore_state(&saved).unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!(&host.session().system_ram()[..2], &[0x37, 0x55]);
+    assert!(host.session().battery().iter().all(|c| c.get() == 0x55));
+}

@@ -864,7 +864,7 @@ impl Apu {
             if self.env_count[p] == 0 {
                 self.env_count[p] = (self.env_reg(p) & 15) + 1;
                 if self.env_decvol[p] != 0 || self.env_reg(p) & 0x20 != 0 {
-                    self.env_decvol[p] = (self.env_decvol[p] - 1) & 15;
+                    self.env_decvol[p] = self.env_decvol[p].wrapping_sub(1) & 15;
                 }
             }
         }
@@ -957,6 +957,71 @@ impl Apu {
 }
 
 impl Apu {
+    // Only a fractional output slot survives a frame. Bound the saved
+    // amplitudes before the filter multiplies them, and the timer phases
+    // before entering any reload loop.
+    pub(crate) fn validate_snapshot(&self) -> crate::snapshot::Result<()> {
+        use crate::snapshot::SnapshotError;
+        // Even all pulse, TND, PCM and expansion channels at maximum
+        // produce less than 4096 per tick, summed over 16 ticks per slot.
+        const MAX_SLOT: i64 = 4096 * 16;
+        const MAX_FILTER: u64 = (MAX_SLOT * VMUL) as u64;
+        let rem = self.sq_chbc;
+        if rem >= 16
+            || self.tnd_chbc != rem
+            || self.mmc5.bc != [rem; 3]
+            || self.offs != ((SOUNDTSINC * u64::from(rem)) >> 16) as u32
+            || self.wave.iter().any(|&w| !(0..MAX_SLOT).contains(&w))
+            || self.acc1.unsigned_abs() > MAX_FILTER
+            || self.acc2.unsigned_abs() > MAX_FILTER
+        {
+            return Err(SnapshotError::Value("mixer"));
+        }
+        if !DMC_TABLE.iter().any(|&n| i64::from(n) == self.dmc_period)
+            || !(1..=i64::from(DMC_TABLE[0])).contains(&self.dmc_acc)
+            || self.dmc_bits >= 8
+            || self.dmc > 127
+            || self.dmc_addr > 0x7fff
+            || self.dmc_size > 4081
+        {
+            return Err(SnapshotError::Value("DMC"));
+        }
+        if self.acc != 0
+            || !(1..=2 * FHINC).contains(&self.fhcnt)
+            || self.fcnt > 3
+            || self.irq_frame_mode > 3
+            || self.next_hook > DMC_TABLE[0]
+            || self.env_decvol.iter().any(|&v| v > 15)
+            || self.env_count.iter().any(|&v| v > 16)
+            || self.sweep_count.iter().any(|v| !(0..=8).contains(v))
+        {
+            return Err(SnapshotError::Value("APU sequencer"));
+        }
+        if self.duty.iter().any(|&v| v > 7)
+            || self.duty_mode.iter().any(|&v| v > 3)
+            || self.freq.iter().chain(&self.mmc5.wl).any(|&v| v > 0x7ff)
+            || self
+                .sqacc
+                .iter()
+                .chain(&self.mmc5.vcount)
+                .any(|v| !(0..=2048 << 18).contains(v))
+            || self.mmc5.dcount.iter().any(|v| !(0..=7).contains(v))
+        {
+            return Err(SnapshotError::Value("pulse"));
+        }
+        if self.tristep > 31
+            || self.tcout > 45
+            || self.tri_period > 0x7ff
+            || self.noise_period as usize >= NOISE_TABLE.len()
+            || self.nreg > 0x7fff
+            || !(0..=2048 << 17).contains(&self.triacc)
+            || !(0..=i64::from(NOISE_TABLE[15]) << 17).contains(&self.noiseacc)
+        {
+            return Err(SnapshotError::Value("triangle/noise"));
+        }
+        Ok(())
+    }
+
     /// Finish a frame of `fc` CPU cycles, producing its 48 kHz samples. The
     /// cycles still pending at the last instruction boundary are applied
     /// first, as the reference does before flushing. Returns any DMC DMA
@@ -1390,5 +1455,41 @@ mod tests {
         assert_eq!(apu.mmc5.wl, [7, 0]);
         assert_eq!(apu.mmc5.running, 1, "the channel keeps running");
         assert_eq!(apu.mmc5.raw, 0x40);
+    }
+
+    #[test]
+    fn snapshot_timers_accept_active_audio_but_reject_non_progress_and_invalid_indices() {
+        let mut apu = Apu::power();
+        for (reg, value) in [
+            (0x4010, 0x4f),
+            (0x4013, 0xff),
+            (0x4015, 0x1f),
+            (0x400c, 0x3f),
+            (0x400e, 0x8f),
+            (0x400f, 0xf8),
+        ] {
+            write(&mut apu, reg, value);
+        }
+        clock_frame(&mut apu, 29781, |_, _| {});
+        apu.validate_snapshot().unwrap();
+        let mut bad = apu.clone();
+        bad.dmc_period = 0;
+        assert!(bad.validate_snapshot().is_err());
+        let mut bad = apu.clone();
+        bad.noise_period = 16;
+        assert!(bad.validate_snapshot().is_err());
+        let mut bad = apu.clone();
+        bad.mmc5.vcount[1] = i64::MIN;
+        assert!(bad.validate_snapshot().is_err());
+        apu.reset();
+        apu.validate_snapshot().unwrap();
+    }
+
+    #[test]
+    fn looping_envelope_wraps_from_zero_to_fifteen() {
+        let mut apu = Apu::power();
+        write(&mut apu, 0x4000, 0x20);
+        apu.envelopes();
+        assert_eq!(apu.env_level(0), 15);
     }
 }

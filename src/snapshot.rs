@@ -7,6 +7,14 @@
 //! Each device lists its fields once with [`snapshot_record`]; a snapshot
 //! test compares the debug images of a restored machine with the original to
 //! catch a field that is missed.
+//!
+//! The SDK accepts exactly the power-on record size for this cartridge.
+//! v1 open MMC5 slots omit their offset; only those missing offsets may
+//! contribute zero padding at the end. Vector lengths come from the loaded
+//! cartridge, never the record. Decoding targets a disposable machine copy:
+//! validate mapper slots before rebuilding bus pages, consume the entire
+//! record, then validate clocks, raster and audio phases before swapping.
+//! The identity distinguishes content; it is not a checksum of mutable RAM.
 
 use std::fmt;
 
@@ -178,9 +186,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One value in a snapshot record. `get` reads into the live value, so a
-/// machine restored into a fresh machine of the same content never needs to
-/// construct a device from parts.
+/// One value in a snapshot record. `get` fills existing storage and can
+/// partially modify it on failure; only decode into a disposable copy.
 pub(crate) trait Pack {
     /// Append the value.
     fn put(&self, w: &mut Writer);

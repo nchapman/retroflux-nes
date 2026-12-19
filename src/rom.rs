@@ -33,7 +33,7 @@ pub struct Rom {
     pub mirroring: Mirroring,
     /// Battery-backed PRG RAM present.
     pub battery: bool,
-    /// PRG RAM size in bytes (always at least 8 KiB for a working board).
+    /// Declared PRG RAM size in bytes; the board decides how much to map.
     pub prg_ram: usize,
     /// Battery-backed PRG RAM size a NES 2.0 header declares on top of
     /// `prg_ram`, in bytes; zero for plain iNES.
@@ -53,9 +53,9 @@ pub enum RomError {
     BadMagic,
     /// The declared PRG/CHR sizes exceed the bytes present.
     Truncated,
-    /// The PRG ROM size is zero or not a power-of-two multiple of 16 KiB.
+    /// Invalid PRG ROM or RAM size, or unsupported size encoding.
     BadPrgSize,
-    /// The CHR ROM size is not a multiple of 8 KiB.
+    /// Invalid CHR ROM or RAM size, or unsupported size encoding.
     BadChrSize,
     /// The mapper is not implemented by this machine.
     UnsupportedMapper(u16),
@@ -67,8 +67,8 @@ impl std::fmt::Display for RomError {
             Self::TooShort => write!(f, "file shorter than an iNES header"),
             Self::BadMagic => write!(f, "missing NES\\x1a signature"),
             Self::Truncated => write!(f, "declared ROM sizes exceed the file"),
-            Self::BadPrgSize => write!(f, "invalid PRG ROM size"),
-            Self::BadChrSize => write!(f, "invalid CHR ROM size"),
+            Self::BadPrgSize => write!(f, "invalid PRG size"),
+            Self::BadChrSize => write!(f, "invalid CHR size"),
             Self::UnsupportedMapper(m) => write!(f, "mapper {m} is not supported"),
         }
     }
@@ -80,12 +80,16 @@ const PRG_BANK: usize = 16 * 1024;
 const CHR_BANK: usize = 8 * 1024;
 const TRAINER: usize = 512;
 
-/// Parse an iNES or NES 2.0 image, validating sizes and the mapper.
+/// Largest RAM declaration representable by a four-bit NES 2.0 shift.
+pub(crate) const MAX_RAM: usize = 64 << 15;
+
+/// Parse an iNES or NES 2.0 image. Board support is checked when loading
+/// the parsed image into [`crate::board::Cartridge`].
 ///
 /// # Errors
 /// Returns [`RomError`] when the signature is missing, the file is too short,
-/// the declared ROM sizes exceed the bytes present, the PRG size is invalid,
-/// or the mapper is unsupported.
+/// a size encoding is unsupported, the declared ROM sizes exceed the bytes
+/// present, or the PRG size is invalid.
 pub fn parse(bytes: &[u8]) -> Result<Rom, RomError> {
     let header = bytes.get(..16).ok_or(RomError::TooShort)?;
     if &header[..4] != b"NES\x1a" {
@@ -134,13 +138,18 @@ fn mapper_number(header: &[u8], nes2: bool) -> u16 {
     mapper
 }
 
-/// PRG and CHR sizes in bytes. Like the reference, NES 2.0 sizes are read
-/// literally from the 12-bit fields; the exponential `$F` nibble form is not
-/// supported and fails as a truncated or empty image.
+/// PRG and CHR sizes in bytes. A high nibble of `$F` selects the unsupported
+/// exponent/multiplier encoding, not a large linear bank count.
 fn rom_sizes(header: &[u8], nes2: bool) -> Result<(usize, usize), RomError> {
     if nes2 {
         let prg_msb = (header[9] & 0x0f) as usize;
         let chr_msb = ((header[9] >> 4) & 0x0f) as usize;
+        if prg_msb == 0x0f {
+            return Err(RomError::BadPrgSize);
+        }
+        if chr_msb == 0x0f {
+            return Err(RomError::BadChrSize);
+        }
         let prg = (prg_msb << 8 | header[4] as usize) * PRG_BANK;
         let chr = (chr_msb << 8 | header[5] as usize) * CHR_BANK;
         Ok((prg, chr))
@@ -269,5 +278,34 @@ mod tests {
     fn four_screen_flag() {
         let rom = parse(&image(1, 1, 0x08)).unwrap();
         assert_eq!(rom.mirroring, Mirroring::FourScreen);
+    }
+
+    #[test]
+    fn rejects_unsupported_exponent_sizes_instead_of_treating_them_as_bank_counts() {
+        for (msb, err) in [(0x0f, RomError::BadPrgSize), (0xf0, RomError::BadChrSize)] {
+            let mut v = header(1, 1, 0, 8);
+            v[9] = msb;
+            assert_eq!(parse(&v).unwrap_err(), err);
+        }
+    }
+
+    #[test]
+    fn every_declared_region_must_fit_including_the_trainer() {
+        let mut v = image(1, 1, 4);
+        v.resize(v.len() + TRAINER, 0);
+        for end in [
+            16,
+            16 + TRAINER - 1,
+            16 + TRAINER + PRG_BANK - 1,
+            v.len() - 1,
+        ] {
+            assert_eq!(parse(&v[..end]).unwrap_err(), RomError::Truncated);
+        }
+        for banks in [0, 3] {
+            assert_eq!(
+                parse(&image(banks, 0, 0)).unwrap_err(),
+                RomError::BadPrgSize
+            );
+        }
     }
 }

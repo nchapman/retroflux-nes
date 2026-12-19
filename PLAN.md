@@ -28,16 +28,25 @@ AV settings and termination at every step.
 Native tests ────────────────┐
 libretro export → SDK adapter ┴→ Machine: power, reset, step, snapshot
                                  ├─ CPU: 2A03 bus-cycle sequencer
-                                 └─ Board: time, DMA, interrupt lines, buses
+                                 └─ BusView: time, DMA, interrupt lines, buses
                                      ├─ CPU RAM, controllers, APU
                                      ├─ PPU: raster, OAM, palette, nametable RAM
                                      └─ Cartridge: PRG, CHR, RAM, mapper
 ```
 
-`Machine` owns all mutable guest state. `Board` is the console interconnect,
-not a cartridge board. Split borrows for a cycle; devices never call back
-through a global machine. Keep these as modules in the existing crate, not a
-framework of pluggable devices. The export contains no emulation logic.
+`Machine` owns mutable guest state. `BusView` in `src/machine.rs` splits
+borrows for a cycle; devices never call back through a global machine.
+`src/board.rs` owns the cartridge, memory windows and static dispatch.
+`src/board/mmc{1,3,5}.rs` own register and mapping rules for those mappers.
+The export contains no emulation logic.
+
+At a host step boundary, decode into a disposable copy and validate device
+clocks and mapping before replacing live state. Snapshots retain a PRG RAM
+mirror, but the SDK's live battery window takes precedence before execution.
+The v1 record keeps its power-on size even for open MMC5 slots. The content
+identity now distinguishes a larger CHR ROM from a smaller one with the same
+concatenated payload. Earlier snapshots where CHR ROM exceeded PRG ROM may
+be rejected; keep battery saves separately.
 
 1. **One clock.** Start with a literal NTSC cycle loop and an integer master
    timestamp (12 ticks per CPU cycle, 4 per PPU dot). Give simultaneous edges

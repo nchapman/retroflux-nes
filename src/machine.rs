@@ -52,6 +52,12 @@ fn content_identity(rom: &Rom) -> u64 {
     for size in [rom.prg_ram, rom.prg_ram_save, rom.chr_ram] {
         fold(&(size as u64).to_le_bytes());
     }
+    // v1 concatenates the two ROMs. With CHR ROM present there is only
+    // one power-of-two split with PRG >= CHR. Preserve that identity and
+    // disambiguate smaller PRG images. CHR RAM has a different record size.
+    if rom.chr.len() > rom.prg.len() {
+        fold(&(rom.prg.len() as u64).to_le_bytes());
+    }
     fold(&rom.prg);
     fold(&rom.chr);
     hash
@@ -185,12 +191,14 @@ impl Machine {
         out.push(SNAPSHOT_MODE_NTSC);
         out.extend_from_slice(&self.identity.to_le_bytes());
         Pack::put(self, &mut Writer::new(&mut out));
+        // Keep the v1 field order and SDK size even when MMC5 unmaps RAM.
+        out.resize(out.len() + self.cart.snapshot_padding(), 0);
         out
     }
 
-    /// Read a [`Machine::snapshot`] record into this machine, which must be
-    /// freshly built from the same content. Nothing changes unless the header
-    /// names this format for this content and every field decodes.
+    /// Read a [`Machine::snapshot`] record for the loaded cartridge. Nothing
+    /// changes unless every field decodes and the device states are safe to
+    /// resume at a frame boundary.
     ///
     /// # Errors
     ///
@@ -215,10 +223,39 @@ impl Machine {
         let mut r = Reader::new(&bytes[SNAPSHOT_HEADER..]);
         let mut decoded = self.clone();
         Pack::get(&mut decoded, &mut r)?;
+        for _ in 0..decoded.cart.snapshot_padding() {
+            if r.u8()? != 0 {
+                return Err(SnapshotError::Value("padding"));
+            }
+        }
         r.finish()?;
+        decoded.validate_snapshot()?;
         decoded.ppu.invalidate_caches();
         *self = decoded;
         Ok(())
+    }
+
+    // Host checkpoints are taken between frames. The CPU can have run
+    // past the last PPU dot by one instruction and DMA; the sound hook can
+    // lag by those same cycles. Bound both before any timestamp arithmetic.
+    fn validate_snapshot(&self) -> crate::snapshot::Result<()> {
+        const MAX_LAG: u64 = 1024; // includes a 512-cycle OAM transfer
+        const MAX_DOT_LAG: u64 = 3 * MAX_LAG;
+        let lag = self
+            .cpu
+            .ts
+            .checked_mul(3)
+            .and_then(|dots| dots.checked_sub(self.total_dots));
+        if self.cpu.ts != self.frame_end_ts
+            || self.cpu.ts > u64::MAX / 4
+            || !matches!(self.cpu.ts.checked_sub(self.cpu.hook_ts), Some(0..=MAX_LAG))
+            || !matches!(lag, Some(0..=MAX_DOT_LAG))
+            || !matches!(self.apu_dma, 0 | 4)
+        {
+            return Err(SnapshotError::Value("frame clock"));
+        }
+        self.apu.validate_snapshot()?;
+        self.ppu.validate_snapshot()
     }
 
     /// Soft reset between frames: register files restart, memory contents persist.
@@ -1032,6 +1069,7 @@ mod tests {
                 slow.run::<false>();
                 let a = fast.snapshot();
                 let b = slow.snapshot();
+                assert_eq!(a.len(), b.len());
                 assert_eq!(
                     a.iter().zip(b).position(|(x, y)| *x != y),
                     None,
@@ -1040,6 +1078,11 @@ mod tests {
                 );
                 assert_eq!(fast.ppu_frame(), slow.ppu_frame());
                 assert_eq!(format!("{:?}", fast.samples), format!("{:?}", slow.samples));
+                if frame == 4 {
+                    // Keep the scalar run continuous while discarding all
+                    // derived pages and raster caches on the fast side.
+                    fast.restore(&a).unwrap();
+                }
             }
         }
     }
@@ -1083,6 +1126,23 @@ mod tests {
                 "page {page}, OAM {addr}"
             );
         }
+    }
+
+    #[test]
+    fn dma_outside_internal_ram_preserves_device_read_side_effects() {
+        let mut fast = Machine::new(&mmc5_rom()).unwrap();
+        fast.pad = [0x55, 0xaa];
+        for page in [0x20, 0x40, 0x52, 0x60, 0xff] {
+            fast.ppu.status = 0x80;
+            let mut slow = fast.clone();
+            fast.bus().run_oam_dma::<true>(page, 0);
+            slow.bus().run_oam_dma::<false>(page, 0);
+            assert!(fast.snapshot() == slow.snapshot(), "page {page:02x}");
+            if page == 0x20 {
+                assert_eq!(fast.ppu.status & 0x80, 0);
+            }
+        }
+        assert_eq!(fast.ports.readbit, [1, 1]);
     }
 
     #[test]
@@ -1269,5 +1329,74 @@ mod tests {
         );
         target.restore(&snap).unwrap();
         assert_ne!(format!("{target:?}"), fresh_image());
+    }
+
+    #[test]
+    fn same_payload_with_a_different_prg_chr_split_is_other_content() {
+        let rom = cnrom_rom();
+        let mut other = rom.clone();
+        other.chr.splice(..0, other.prg.drain(0x4000..));
+        let mut target = Machine::new(&rom).unwrap();
+        let wrong = Machine::new(&other).unwrap().snapshot();
+        assert_eq!(target.restore(&wrong), Err(SnapshotError::Content));
+    }
+
+    #[test]
+    fn impossible_frame_boundaries_are_refused_before_running_the_next_frame() {
+        let mut live = Machine::new(&mmc1_rom()).unwrap();
+        live.run_frame();
+        let before = live.snapshot();
+        let mut refuse = |bad: Machine| {
+            assert!(matches!(
+                live.restore(&bad.snapshot()),
+                Err(SnapshotError::Value(_))
+            ));
+            assert!(before == live.snapshot());
+        };
+        let clean = Machine::new(&mmc1_rom()).unwrap();
+        let mut bad = clean.clone();
+        bad.frame_end_ts = 99;
+        refuse(bad);
+        let mut bad = clean.clone();
+        bad.cpu.ts = u64::MAX;
+        bad.frame_end_ts = bad.cpu.ts;
+        refuse(bad);
+        let mut bad = clean.clone();
+        bad.total_dots = u64::MAX;
+        refuse(bad);
+        let mut bad = clean.clone();
+        bad.apu_dma = u32::MAX;
+        refuse(bad);
+        let mut bad = clean.clone();
+        bad.ppu.kook = 2;
+        refuse(bad);
+        let mut bad = clean;
+        bad.ppu.dots = u32::MAX;
+        refuse(bad);
+    }
+
+    #[test]
+    fn malformed_device_counters_do_not_reach_the_mixer_or_renderer() {
+        let mut target = Machine::new(&cnrom_rom()).unwrap();
+        let mut prefix = Vec::new();
+        target.cpu.put(&mut Writer::new(&mut prefix));
+        let apu = SNAPSHOT_HEADER + prefix.len();
+        target.apu.put(&mut Writer::new(&mut prefix));
+        let ppu = SNAPSHOT_HEADER + prefix.len();
+        target.ppu.put(&mut Writer::new(&mut prefix));
+        let end = SNAPSHOT_HEADER + prefix.len();
+        let clean = target.snapshot();
+        // v1: wave[4096], pulse cursor, timers, duty and duty mode. The
+        // PPU record ends with numsprites, two flags, X and hit mask.
+        let pulse = apu + 4096 * 8;
+        for i in [apu + 7, pulse + 19, pulse + 22, ppu + 6, end - 8] {
+            let mut bad = clean.clone();
+            bad[i] = 0xff;
+            assert!(
+                matches!(target.restore(&bad), Err(SnapshotError::Value(_))),
+                "byte {i}"
+            );
+            assert!(target.snapshot() == clean);
+        }
     }
 }

@@ -32,8 +32,6 @@ use retroflux_sdk::{
 /// The NES core: one deterministic machine behind the SDK.
 pub struct Core {
     machine: Machine,
-    /// The parsed cartridge: a snapshot restores into a fresh machine of the same content.
-    rom: rom::Rom,
     /// Snapshot size for the loaded content.
     state_bytes: usize,
     settings: Settings,
@@ -98,7 +96,6 @@ impl Emulator for Core {
         let state_bytes = machine.snapshot().len();
         Ok(Self {
             machine,
-            rom,
             state_bytes,
             display: settings.display,
             options_pending: true,
@@ -175,10 +172,13 @@ impl Emulator for Core {
     }
 
     fn unserialize(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        let mut fresh = Machine::new(&self.rom)?;
-        fresh.restore(bytes)?;
+        if bytes.len() != self.state_bytes {
+            return Err(SnapshotError::Length.into());
+        }
+        // Machine::restore validates the header before cloning and commits
+        // only a fully decoded record. Host settings and battery stay put.
+        self.machine.restore(bytes)?;
         self.options_pending = true;
-        self.machine = fresh;
         Ok(())
     }
 }

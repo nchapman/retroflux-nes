@@ -1,8 +1,9 @@
 # Retroflux NES v0.1 release preparation
 
 **[Download v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0).**
-Choose the ZIP for your operating system and CPU. Verify its SHA-256 against
-`SHA256SUMS-binaries` on the release page and extract it into a new folder.
+Choose the ZIP for your operating system and CPU. Verify its SHA-256 using
+`SHA256SUMS-linux` for Linux or `SHA256SUMS-binaries` for macOS and Windows.
+Extract it into a new folder.
 Keep the license and notices with the library. In RetroArch, put the library
 in the cores directory and the `.info` file in the core info directory.
 The `-source-vendored.tar.gz` asset includes the locked dependencies and

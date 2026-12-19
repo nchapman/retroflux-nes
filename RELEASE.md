@@ -1,6 +1,13 @@
 # Retroflux NES v0.1 release preparation
 
-**Unreleased.** This product versions independently of Retroflux and other
+**[v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0) is a source release.**
+Download `retroflux-nes-0.1.0-source.tar.gz` and `SHA256SUMS` into the same
+directory. Verify the archive with `shasum -a 256 -c SHA256SUMS` or
+`sha256sum -c SHA256SUMS` before extracting it. Follow the
+[build instructions](README.md) from the extracted directory. Cargo fetches
+the locked dependencies on the first build. No prebuilt core is included.
+
+This product versions independently of Retroflux and other
 cores. Keep the SDK and Lab at the same published Git commit; update all pin
 references and the lockfile together. The current [snapshot format](src/machine.rs)
 is v1, independent of the product version and libretro API v1.

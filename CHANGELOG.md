@@ -1,6 +1,6 @@
 # Retroflux NES changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2026-12-19
 
 - Native Nintendo Entertainment System core and libretro export, with battery saves
   and [machine snapshots](src/machine.rs) (format v1).
@@ -8,4 +8,4 @@
   and RetroArch metadata generation.
 
 See [release preparation](RELEASE.md) for qualification and distribution
-requirements. This version does not indicate a published binary.
+requirements. This release ships source only.

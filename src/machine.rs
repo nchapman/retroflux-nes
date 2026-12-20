@@ -10,6 +10,8 @@ use crate::apu::Apu;
 use crate::board::Cartridge;
 use crate::cpu::{Bus, Cpu};
 use crate::ppu::Ppu;
+#[cfg(feature = "profile")]
+use crate::profile::{Counter, add};
 use crate::rom::{self, Mirroring, Rom};
 use retroflux_sdk::{Button, Joypad, StereoSample};
 #[cfg(feature = "watch")]
@@ -356,6 +358,8 @@ impl Machine {
         let dma = self.apu.frame_end(ran, &mut |a| self.cart.cpu_read(a));
         self.cpu.ts += u64::from(dma);
         self.cpu.hook_ts += u64::from(dma);
+        #[cfg(feature = "profile")]
+        add(Counter::CpuCycles, self.cpu.ts - self.frame_end_ts);
         self.frame_end_ts = self.cpu.ts;
         self.samples = std::mem::take(&mut self.apu.samples);
         self.total_dots += frame_dots + u64::from(dma) * 3;
@@ -544,7 +548,14 @@ impl BusView<'_> {
         };
         let hook = cpu.hook_ts;
         let deadline = wake.min(hook + u64::from(self.apu.until_hook()));
+        #[cfg(feature = "profile")]
+        let before = cpu.ts;
         if cpu.skip_idle(code, self.ram, self.open_bus, deadline, status) {
+            #[cfg(feature = "profile")]
+            {
+                add(Counter::IdleBatches, 1);
+                add(Counter::IdleCycles, cpu.ts - before);
+            }
             self.sound_tick((cpu.hook_ts - hook) as u32, cpu.hook_ts);
         }
     }
@@ -554,7 +565,11 @@ impl BusView<'_> {
         let bulk = FAST && page < 0x20;
         #[cfg(feature = "registers")]
         let bulk = bulk && !crate::registers::active();
+        #[cfg(feature = "profile")]
+        add(Counter::OamTransfers, 1);
         if bulk {
+            #[cfg(feature = "profile")]
+            add(Counter::OamBulk, 1);
             self.catch_up();
             let bytes = &self.ram.as_chunks::<256>().0[usize::from(page & 7)];
             self.ppu.transfer_oam(bytes);
@@ -628,10 +643,14 @@ impl Bus for BusView<'_> {
         // Only look ahead within immutable PRG. At a bank edge or in RAM
         // the ordinary bus reads must see the mapping at each access.
         if let [op, lo, hi, ..] = *self.cart.code_window(pc) {
+            #[cfg(feature = "profile")]
+            add(Counter::OpcodeWindow, 1);
             *self.open_bus = op;
             self.operands = Some([lo, hi]);
             op
         } else {
+            #[cfg(feature = "profile")]
+            add(Counter::OpcodeBus, 1);
             self.operands = None;
             self.read_bus(pc, ts)
         }

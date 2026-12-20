@@ -4,6 +4,8 @@
 
 use super::{BEHIND, Ppu, TILES, WIDTH, background_palettes, tile_pixels};
 use crate::board::Cartridge;
+#[cfg(feature = "profile")]
+use crate::profile::{Counter, add};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Inputs {
@@ -56,6 +58,8 @@ impl Rows {
 impl Ppu {
     pub(super) fn finish_background(&mut self, cart: &mut Cartridge) {
         if self.raster.firsttile != 0 || !self.screen_on() || !cart.cacheable_nametables() {
+            #[cfg(feature = "profile")]
+            add(Counter::BackgroundFallback, 1);
             self.refresh_line(super::LINE_END, cart);
             return;
         }
@@ -67,7 +71,12 @@ impl Ppu {
             .as_ref()
             .is_some_and(|row| row.generation == generation && row.inputs == inputs)
         {
+            #[cfg(feature = "profile")]
+            add(Counter::BackgroundBuild, 1);
             cart.rows.entries[y] = Some(self.fetch_row(inputs, generation, cart));
+        } else {
+            #[cfg(feature = "profile")]
+            add(Counter::BackgroundReuse, 1);
         }
         if let Some(row) = &cart.rows.entries[y] {
             let x = usize::from(self.x_offset & 7);

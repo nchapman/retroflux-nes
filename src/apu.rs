@@ -5,6 +5,8 @@
 //! the two-stage post filter, and emits the actual 48 kHz sample count for the
 //! frame. Constants were measured on the reference (see `tables`).
 
+#[cfg(feature = "profile")]
+use crate::profile::{Counter, add};
 use crate::snapshot::snapshot_record;
 use crate::tables::{DMC_TABLE, LENGTH_TABLE, NOISE_TABLE, RECT_DUTIES, WL1_BASE, WL2_BASE};
 use retroflux_sdk::StereoSample;
@@ -298,6 +300,8 @@ impl Apu {
     }
 
     fn add_run(&mut self, start: u32, n: u32, value: i64) {
+        #[cfg(feature = "profile")]
+        add(Counter::MixRuns, 1);
         let mut v = start;
         let mut cnt = n;
         while cnt > 0 {
@@ -460,6 +464,8 @@ impl Apu {
     }
 
     fn emit(&mut self, nslots: usize) -> Vec<StereoSample> {
+        #[cfg(feature = "profile")]
+        add(Counter::AudioSamples, nslots as u64);
         let mut out = Vec::with_capacity(nslots);
         for i in 0..nslots {
             let ino = self.wave[i] * VMUL;
@@ -785,6 +791,8 @@ impl Apu {
 
     /// One frame-counter step (envelope / length / sweep / linear counter).
     fn step(&mut self, ts: u32) {
+        #[cfg(feature = "profile")]
+        add(Counter::SequencerSteps, 1);
         // With the frame IRQ inhibited, the reference waits an extra period
         // after the fourth step, as its 4-step sequence does after $4017.
         if self.fcnt == 3 && self.irq_frame_mode & 2 != 0 {
@@ -872,6 +880,8 @@ impl Apu {
 
     fn dmc_dma(&mut self, prg: &mut impl FnMut(u16) -> u8) -> u32 {
         if self.dmc_size != 0 && !self.dmc_have_dma {
+            #[cfg(feature = "profile")]
+            add(Counter::DmcBytes, 1);
             let a = 0x8000 + self.dmc_addr;
             prg(a);
             prg(a);
@@ -917,6 +927,8 @@ impl Apu {
     /// sequencer and DMC timers, flushing output up to each event. Returns the
     /// DMC DMA cycles the CPU owes.
     fn hook(&mut self, c: u32, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
+        #[cfg(feature = "profile")]
+        add(Counter::AudioHooks, 1);
         self.fhcnt -= c as i64 * 48;
         if self.fhcnt <= 0 {
             self.step(ts);

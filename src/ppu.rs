@@ -16,6 +16,8 @@ pub(crate) use rows::Rows;
 
 use crate::board::Cartridge;
 use crate::options::Palette;
+#[cfg(feature = "profile")]
+use crate::profile::{Counter, add};
 use crate::snapshot::snapshot_record;
 use crate::tables::{EMPHASIS, PALETTE};
 
@@ -583,6 +585,8 @@ impl Ppu {
         if blank {
             self.fill_backdrop(lasttile - firsttile);
         } else {
+            #[cfg(feature = "profile")]
+            add(Counter::ProgressiveTiles, (lasttile - firsttile) as u64);
             self.render_tiles(firsttile, lasttile, cart);
         }
         self.raster.firsttile = lasttile;
@@ -708,6 +712,8 @@ impl Ppu {
             if self.rgb_valid && self.unchanged[sy] {
                 continue;
             }
+            #[cfg(feature = "profile")]
+            add(Counter::RgbRows, 1);
             let palette = &colors[usize::from(self.emph_lines[sy] & 7)];
             let src = &self.pixels[sy * WIDTH..][..WIDTH];
             if self.colors.is_none() && self.emph_lines[sy] == 0 {
@@ -907,6 +913,8 @@ impl Ppu {
             let [y, tile, attr, x] = entries[i];
             self.raster.blurp |= i == 0;
             let row = self.sprite_row(tile, attr, n as u32 - u32::from(y), vofs) as u16;
+            #[cfg(feature = "profile")]
+            add(Counter::SpriteRows, 1);
             let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
             if self.raster.numsprites < 8 {
                 self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);

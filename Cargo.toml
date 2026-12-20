@@ -30,6 +30,7 @@ publish.workspace = true
 name = "native_retroflux_nes"
 
 [features]
+profile = []
 registers = ["dep:retroflux-trace"]
 watch = ["dep:retroflux-trace"]
 

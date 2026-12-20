@@ -97,3 +97,64 @@ Don't average percentiles. A lead of only a few percent can shift between runs.
   frame by frame, including after reset, snapshot restore and battery restore.
 - `mise run check` runs all of these; `verify` and `suite transitions` are the
   differential tests against the pinned FCEUmm.
+
+## Native frame profiles
+
+For work counters alongside per-frame **native SDK** times, use existing
+frozen inputs (no model or new recording). For example, after the local
+preflight and gameplay verification above:
+
+```sh
+mise run profile -- --suite ntsc --case super-mario-bros --first 721 --frames 120 \
+  --output target/profiles/mario/capture.json
+retroflux-lab profile report --input target/profiles/mario/capture.json \
+  --output target/profiles/mario/report.json --html target/profiles/mario/index.html
+retroflux-lab profile breakdown --input target/profiles/mario/capture.json \
+  --counter dist.ppu.background_row.reuse
+```
+
+The task uses the pinned Lab to verify and export the workload from
+`retroflux.local.toml`. For offline analysis, use a trusted newer Lab with
+`profile report` and `profile breakdown`; the port's pinned Lab predates
+those commands. The analyzer does not load either core or need the frozen
+inputs. Keep the capture and generated report private and use new output
+paths. `--suite tas` selects the frozen movies. Omit `--case` for a suite
+map, `--first` to start at frame 1, or `--frames` to run through each
+selected route's end. `--trials` defaults to 3.
+
+Each trial starts at power-on and replays any pre-roll. Only native SDK
+steps in the selected interval are timed, using counting sinks, in a
+release build **without** the `profile` feature. A separate release build
+with `--features profile` measures work in the same window. Both passes
+use the pinned SDK benchmark's full-replay AV/state digest and reject any
+disagreement. The benchmark API also performs an independent timing pass
+when it computes that digest; none of those extra timings enter the capture.
+Neither a matching digest nor faster frame times replace reference replay.
+
+The `profile` feature is off by default. Its counters are thread-local,
+not guest state, and compiled out with the feature off. Each series
+contains one count per observed frame, including zeros. Work counts are
+not wall time:
+
+- `dist.cpu.opcode_fetch.{window,bus}` partitions actual opcode fetches
+  by whether they use an immutable PRG window (not operand reads or folded
+  iterations). `cpu.idle_batches` counts successful loop folds;
+  `cpu.idle_cycles` counts the guest cycles those folds represent.
+  `scheduler.cpu_cycles` is the per-frame CPU timestamp delta, including
+  folded cycles and DMA charges.
+- `dist.ppu.background_row.{reuse,build,fallback}` partitions visible
+  row finishes: cached row hit, row built and cached, or row finish without
+  using that cache path (including blank or partially rendered lines).
+  `ppu.progressive_tiles` counts tiles actually fetched by incremental
+  rendering, including lookahead but not backdrop fills or cache builds.
+  `ppu.sprite_pattern_rows` counts sprite row fetches (including extras in
+  unlimited mode), and `ppu.rgb_converted_rows` excludes cropped or reused
+  RGB rows.
+- `apu.hooks` counts scheduler hook calls, `apu.sequencer_steps` counts
+  frame-counter advances (including immediate register effects),
+  `apu.mix_runs` counts constant-amplitude spans passed to the mixer
+  (including zero amplitude), and `apu.stereo_samples` counts emitted pairs.
+- `dma.oam_transfers` counts completed 256-byte transfers;
+  `dma.oam_bulk_transfers` is the subset copied from internal RAM in bulk.
+  `dma.dmc_bytes` counts sample bytes fetched, not the four charged cycles
+  per byte.

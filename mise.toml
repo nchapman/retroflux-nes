@@ -30,6 +30,10 @@ run = "bash tools/register-coverage.sh"
 description = "Require 90% native line coverage without ROMs (requires cargo-llvm-cov)"
 run = "cargo llvm-cov --locked --fail-under-lines 90 -p retroflux-nes --lib --tests"
 
+[tasks.profile]
+description = "Capture native release timings and NES work counters on frozen inputs"
+run = "python3 -B tools/profile_run.py"
+
 [tasks."bench:compare"]
 description = "Compare native frame timings against a trusted local Git revision"
 run = "python3 -B tools/bench_compare.py"
@@ -69,7 +73,9 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
-    "cargo test --locked --example conformance",
+    "cargo test --locked --example conformance --example profile",
+    "cargo test --locked --features profile --example profile",
+    "python3 -B tools/test_profile_run.py",
     "cargo test --locked --features registers,watch --lib --example registers --example watch --example bench",
 ]
 

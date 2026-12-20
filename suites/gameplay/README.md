@@ -37,9 +37,8 @@ mise run verify:full
 
 After verifying parity, use
 `mise run bench:suite -- --suite ntsc --trials 3` to time the candidate export.
-The pinned Lab measures speed only. With a trusted newer Lab selected via
-`RETROFLUX_LAB` that lists both flags in `suite bench --help`, append
-`--paired --verify-first` to require a match before timing both cores.
+With the pinned Lab, append `--paired --verify-first` to require a match
+before timing both cores.
 
 To reproduce the reference check independently, set `core` to the trusted
 FCEUmm library. Check pins with `doctor` first. For a negative control, add

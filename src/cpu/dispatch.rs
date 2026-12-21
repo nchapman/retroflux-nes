@@ -2,7 +2,10 @@
 //! FCEUmm fb919fb timing and opcode reference: src/x6502.c and src/ops.h,
 //! both Copyright (C) 2002 Xodnizel, GPL-2.0-or-later.
 
-use super::{B, Bus, C, Cpu, I, N, U, V, Z};
+use super::{B, Bus, C, Cpu, D, I, Modify, N, U, V, Z};
+
+const SHIFT: [Modify; 4] = [Modify::Asl, Modify::Rol, Modify::Lsr, Modify::Ror];
+const STEP: [Modify; 2] = [Modify::Dec, Modify::Inc];
 
 // The addressing field is bits 4..2. Restore its fixed bits for families
 // with only direct (zp, abs, zp indexed, abs indexed) or indirect modes.
@@ -35,9 +38,14 @@ impl Cpu {
             StaIndirect("100 i:b1 0001") => self.write_op(bus, indirect(i), self.a),
             StaAbsY(0x99) => self.write_op(bus, ABS_Y, self.a),
 
-            ShiftA("0 kind:b2 01010") => self.a = self.rmw_op(kind, self.a),
-            ShiftMem("0 kind:b2 m:b2 110") => self.rmw_mem(bus, direct(m), kind),
-            DecInc("11 inc:b1 m:b2 110") => self.rmw_mem(bus, direct(m), 4 + inc),
+            ShiftA("0 kind:r2 01010") => self.a = self.modify(SHIFT[kind], self.a),
+            // Bit 0 adds the unofficial ALU operation to direct memory forms.
+            ShiftMem("0 kind:r2 m:b2 11 composite:bool") => {
+                self.rmw_mem(bus, direct(m), SHIFT[kind], composite)
+            }
+            DecInc("11 inc:r1 m:b2 11 composite:bool") => {
+                self.rmw_mem(bus, direct(m), STEP[inc], composite)
+            }
             Bit("0010 a:b1 100") => self.read_op(bus, direct(a), Self::bit),
             Cpy("1100 a:b1 100") => self.read_op(bus, direct(a), |cpu, x| cpu.cmp_reg(cpu.y, x)),
             Cpx("1110 a:b1 100") => self.read_op(bus, direct(a), |cpu, x| cpu.cmp_reg(cpu.x, x)),
@@ -84,16 +92,18 @@ impl Cpu {
             Cli(0x58) => self.p &= !I,
             Sei(0x78) => self.p |= I,
             Clv(0xb8) => self.p &= !V,
-            Cld(0xd8) => self.p &= !0x08,
-            Sed(0xf8) => self.p |= 0x08,
+            Cld(0xd8) => self.p &= !D,
+            Sed(0xf8) => self.p |= D,
 
-            // SLO/RLA/SRE/RRA and DCP/ISB share the six ordinary RMW selectors.
-            Composite("0 kind:b2 m:b2 111") => self.rmw_unoff(bus, direct(m), kind),
-            CompositeIndirect("0 kind:b2 i:b1 0011") => self.rmw_unoff(bus, indirect(i), kind),
-            CompositeAbsY("0 kind:b2 11011") => self.rmw_unoff(bus, ABS_Y, kind),
-            DcpIsb("11 inc:b1 m:b2 111") => self.rmw_unoff(bus, direct(m), 4 + inc),
-            DcpIsbIndirect("11 inc:b1 i:b1 0011") => self.rmw_unoff(bus, indirect(i), 4 + inc),
-            DcpIsbAbsY("11 inc:b1 11011") => self.rmw_unoff(bus, ABS_Y, 4 + inc),
+            // Only the unofficial composites have indirect and absolute-Y forms.
+            CompositeIndirect("0 kind:r2 i:b1 0011") => {
+                self.rmw_mem(bus, indirect(i), SHIFT[kind], true)
+            }
+            CompositeAbsY("0 kind:r2 11011") => self.rmw_mem(bus, ABS_Y, SHIFT[kind], true),
+            DcpIsbIndirect("11 inc:r1 i:b1 0011") => {
+                self.rmw_mem(bus, indirect(i), STEP[inc], true)
+            }
+            DcpIsbAbsY("11 inc:r1 11011") => self.rmw_mem(bus, ABS_Y, STEP[inc], true),
             Sax("1000 a:b1 111") => self.write_op(bus, direct(a), self.a & self.x),
             SaxZpY(0x97) => self.store_zp_y(bus, self.a & self.x),
             SaxIndirect(0x83) => self.write_op(bus, indirect(0), self.a & self.x),

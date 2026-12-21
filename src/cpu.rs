@@ -37,10 +37,12 @@ mod dispatch;
 mod idle;
 
 use crate::snapshot::snapshot_record;
+use retroflux_cpu::Word;
 
 const C: u8 = 0x01;
 const Z: u8 = 0x02;
 const I: u8 = 0x04;
+const D: u8 = 0x08;
 const B: u8 = 0x10;
 const U: u8 = 0x20;
 const V: u8 = 0x40;
@@ -338,46 +340,49 @@ impl Cpu {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Modify {
+    Asl,
+    Rol,
+    Lsr,
+    Ror,
+    Dec,
+    Inc,
+}
+
 impl Cpu {
+    fn set_carry(&mut self, carry: bool) {
+        self.p = (self.p & !C) | u8::from(carry);
+    }
+
+    fn arithmetic(&mut self, value: u8, carry: bool, overflow: bool) {
+        self.set_carry(carry);
+        self.p = (self.p & !V) | if overflow { V } else { 0 };
+        self.lda(value);
+    }
+
+    // D is stored but the 2A03 always uses binary arithmetic.
     fn adc(&mut self, x: u8) {
-        let a = self.a as u16;
-        let xx = x as u16;
-        let cin = (self.p & C) as u16;
-        let sum = a + xx + cin;
-        self.p &= !(C | V | Z | N);
-        if sum > 0xff {
-            self.p |= C;
-        }
-        if (!(a ^ xx) & (a ^ sum) & 0x80) != 0 {
-            self.p |= V;
-        }
-        self.a = sum as u8;
-        self.set_zn(self.a);
+        let sum = self.a.add_flags(x, self.p & C != 0, 0);
+        self.arithmetic(sum.value, sum.carry, sum.overflow);
     }
 
     fn sbc(&mut self, x: u8) {
-        let a = self.a as u16;
-        let xx = x as u16;
-        let cin = ((self.p & C) ^ 1) as u16;
-        let diff = a.wrapping_sub(xx).wrapping_sub(cin);
-        self.p &= !(C | V | Z | N);
-        if diff < 0x100 {
-            self.p |= C;
-        }
-        if ((a ^ diff) & (a ^ xx) & 0x80) != 0 {
-            self.p |= V;
-        }
-        self.a = diff as u8;
-        self.set_zn(self.a);
+        // C means no borrow on both input and output.
+        let diff = self.a.sub_flags(x, self.p & C == 0, 0);
+        self.arithmetic(diff.value, !diff.borrow, diff.overflow);
+    }
+
+    // AXS also writes the comparison result to X.
+    fn compare(&mut self, reg: u8, x: u8) -> u8 {
+        let diff = reg.sub_flags(x, false, 0);
+        self.set_carry(!diff.borrow);
+        self.set_zn(diff.value);
+        diff.value
     }
 
     fn cmp_reg(&mut self, reg: u8, x: u8) {
-        let t = (reg as u16).wrapping_sub(x as u16);
-        self.p &= !C;
-        if t < 0x100 {
-            self.p |= C;
-        }
-        self.set_zn(t as u8);
+        self.compare(reg, x);
     }
 
     fn bit(&mut self, x: u8) {
@@ -389,64 +394,45 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn rmw_op(&mut self, kind: u8, x: u8) -> u8 {
-        match kind {
-            0 => {
-                // ASL
-                self.p &= !C;
-                self.p |= x >> 7;
-                let r = x << 1;
-                self.set_zn(r);
-                r
+    fn modify(&mut self, kind: Modify, x: u8) -> u8 {
+        let incoming = match kind {
+            Modify::Rol | Modify::Ror => self.p & C,
+            _ => 0,
+        };
+        let result = match kind {
+            Modify::Asl | Modify::Rol => {
+                self.set_carry(x.high_bit());
+                (x << 1) | incoming
             }
-            1 => {
-                // ROL
-                let old = x >> 7;
-                let r = (x << 1) | (self.p & C);
-                self.p &= !(Z | N | C);
-                self.p |= old;
-                self.set_zn(r);
-                r
+            Modify::Lsr | Modify::Ror => {
+                self.set_carry(x & 1 != 0);
+                (x >> 1) | (incoming << 7)
             }
-            2 => {
-                // LSR
-                self.p &= !(C | N | Z);
-                self.p |= x & 1;
-                let r = x >> 1;
-                self.set_zn(r);
-                r
-            }
-            3 => {
-                // ROR
-                let old = x & 1;
-                let r = (x >> 1) | ((self.p & C) << 7);
-                self.p &= !(Z | N | C);
-                self.p |= old;
-                self.set_zn(r);
-                r
-            }
-            4 => {
-                // DEC
-                let r = x.wrapping_sub(1);
-                self.set_zn(r);
-                r
-            }
-            _ => {
-                // INC
-                let r = x.wrapping_add(1);
-                self.set_zn(r);
-                r
-            }
-        }
+            Modify::Dec => x.wrapping_sub(1),
+            Modify::Inc => x.wrapping_add(1),
+        };
+        self.set_zn(result);
+        result
     }
 
     #[inline(always)]
-    fn rmw_mem(&mut self, bus: &mut impl Bus, mode: u8, kind: u8) {
+    fn rmw_mem(&mut self, bus: &mut impl Bus, mode: u8, kind: Modify, composite: bool) {
         let addr = self.rmw_addr(mode, bus);
         let x = bus.read(addr, self.ts);
         bus.write(addr, x, self.ts);
-        let r = self.rmw_op(kind, x);
-        bus.write(addr, r, self.ts);
+        let result = self.modify(kind, x);
+        if composite {
+            // RRA feeds ROR's outgoing carry into ADC. INC leaves C for ISB.
+            match kind {
+                Modify::Asl => self.lda(self.a | result),    // SLO
+                Modify::Rol => self.lda(self.a & result),    // RLA
+                Modify::Lsr => self.lda(self.a ^ result),    // SRE
+                Modify::Ror => self.adc(result),             // RRA
+                Modify::Dec => self.cmp_reg(self.a, result), // DCP
+                Modify::Inc => self.sbc(result),             // ISB
+            }
+        }
+        bus.write(addr, result, self.ts);
     }
 
     fn lda(&mut self, x: u8) {
@@ -466,66 +452,6 @@ impl Cpu {
 
     fn store(&mut self, bus: &mut impl Bus, addr: u16, v: u8) {
         bus.write(addr, v, self.ts);
-    }
-
-    /// Unofficial read-modify-write combining a shift with an ALU op.
-    #[inline(always)]
-    fn rmw_unoff(&mut self, bus: &mut impl Bus, mode: u8, kind: u8) {
-        let addr = self.rmw_addr(mode, bus);
-        let x = bus.read(addr, self.ts);
-        bus.write(addr, x, self.ts);
-        let r = match kind {
-            0 => {
-                // SLO: ASL then ORA
-                self.p &= !C;
-                self.p |= x >> 7;
-                let r = x << 1;
-                self.a |= r;
-                self.set_zn(self.a);
-                r
-            }
-            1 => {
-                // RLA: ROL then AND
-                let old = x >> 7;
-                let r = (x << 1) | (self.p & C);
-                self.p &= !(Z | N | C);
-                self.p |= old;
-                self.a &= r;
-                self.set_zn(self.a);
-                r
-            }
-            2 => {
-                // SRE: LSR then EOR
-                self.p &= !(C | N | Z);
-                self.p |= x & 1;
-                let r = x >> 1;
-                self.a ^= r;
-                self.set_zn(self.a);
-                r
-            }
-            3 => {
-                // RRA: ROR then ADC
-                let old = x & 1;
-                let r = (x >> 1) | ((self.p & C) << 7);
-                self.p &= !(Z | N | C);
-                self.p |= old;
-                self.adc(r);
-                r
-            }
-            4 => {
-                // DCP: DEC then CMP
-                let r = x.wrapping_sub(1);
-                self.cmp_reg(self.a, r);
-                r
-            }
-            _ => {
-                // ISB: INC then SBC
-                let r = x.wrapping_add(1);
-                self.sbc(r);
-                r
-            }
-        };
-        bus.write(addr, r, self.ts);
     }
 }
 
@@ -610,42 +536,23 @@ impl Cpu {
     }
 
     fn anc(&mut self, x: u8) {
-        self.a &= x;
-        self.set_zn(self.a);
-        self.p &= !C;
-        self.p |= self.a >> 7;
+        self.lda(self.a & x);
+        self.set_carry(self.a.high_bit());
     }
 
     fn alr(&mut self, x: u8) {
-        // ALR: AND then LSR A
-        self.a &= x;
-        self.p &= !(C | N | Z);
-        self.p |= self.a & 1;
-        self.a >>= 1;
-        self.set_zn(self.a);
+        self.a = self.modify(Modify::Lsr, self.a & x);
     }
 
     fn arr(&mut self, x: u8) {
-        // ARR: AND then ROR A with unusual flags
-        let t = self.a & x;
-        let r = (t >> 1) | ((self.p & C) << 7);
-        self.a = r;
-        self.set_zn(r);
-        self.p &= !(C | V);
-        self.p |= (r >> 6) & 1;
-        self.p |= (r ^ (r << 1)) & V;
+        // ARR takes C from result bit 6 and V from bit 6 XOR bit 5.
+        self.a = self.modify(Modify::Ror, self.a & x);
+        self.set_carry(self.a & 0x40 != 0);
+        self.p = (self.p & !V) | ((self.a ^ (self.a << 1)) & V);
     }
 
     fn axs(&mut self, x: u8) {
-        // AXS: X <- (A & X) - imm
-        let t = (self.a & self.x) as u16;
-        let d = t.wrapping_sub(x as u16);
-        self.x = d as u8;
-        self.p &= !C;
-        if d < 0x100 {
-            self.p |= C;
-        }
-        self.set_zn(self.x);
+        self.x = self.compare(self.a & self.x, x);
     }
 
     fn lax(&mut self, x: u8) {
@@ -662,6 +569,7 @@ mod tests {
         ram: Vec<u8>,
         ticks: u32,
         accesses: u32,
+        writes: Vec<(u16, u8, u64)>,
     }
 
     impl RamBus {
@@ -670,6 +578,7 @@ mod tests {
                 ram: vec![0; 65536],
                 ticks: 0,
                 accesses: 0,
+                writes: Vec::new(),
             }
         }
         fn load(&mut self, addr: u16, code: &[u8]) {
@@ -688,8 +597,9 @@ mod tests {
             self.accesses += 1;
             self.ram[addr as usize]
         }
-        fn write(&mut self, addr: u16, value: u8, _ts: u64) {
+        fn write(&mut self, addr: u16, value: u8, ts: u64) {
             self.accesses += 1;
+            self.writes.push((addr, value, ts));
             self.ram[addr as usize] = value;
         }
         fn sound_tick(&mut self, cycles: u32, _ts: u64) -> u32 {
@@ -707,8 +617,147 @@ mod tests {
         (cpu, bus)
     }
 
+    fn zn(value: u8) -> u8 {
+        match value {
+            0 => Z,
+            1..=127 => 0,
+            _ => N,
+        }
+    }
+
     #[test]
-    fn unofficial_composites_write_back_before_using_the_result() {
+    fn binary_adc_and_sbc_ignore_decimal_and_replace_all_four_flags() {
+        let mut cpu = Cpu::power();
+        for (a, x, p) in retroflux_cpu::byte_cases([0, C, !C, u8::MAX]) {
+            let carry = i16::from(p & C);
+            let (lhs, rhs) = (i16::from(a), i16::from(x));
+            let (sa, sx) = (i16::from(a as i8), i16::from(x as i8));
+            for (subtract, wide, signed_result) in [
+                (false, lhs + rhs + carry, sa + sx + carry),
+                (true, lhs - rhs - (1 - carry), sa - sx - (1 - carry)),
+            ] {
+                cpu.a = a;
+                cpu.p = p;
+                if subtract {
+                    cpu.sbc(x);
+                } else {
+                    cpu.adc(x);
+                }
+                let result = wide as u8;
+                let mut flags = (p & !(C | V | Z | N)) | zn(result);
+                let carry_out = if subtract { wide >= 0 } else { wide > 255 };
+                if carry_out {
+                    flags |= C;
+                }
+                if !(-128..=127).contains(&signed_result) {
+                    flags |= V;
+                }
+                assert_eq!(
+                    (cpu.a, cpu.p),
+                    (result, flags),
+                    "a={a} x={x} p={p} subtract={subtract}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sed_and_cld_only_change_the_stored_decimal_flag() {
+        let (mut cpu, mut bus) = boot(&[0xf8, 0x69, 0x07, 0x38, 0xe9, 0x01, 0xd8]);
+        cpu.a = 0x09;
+        for (a, p) in [
+            (0x09, I | D),     // SED
+            (0x10, I | D),     // ADC #7, no decimal adjustment
+            (0x10, I | D | C), // SEC
+            (0x0f, I | D | C), // SBC #1
+            (0x0f, I | C),     // CLD
+        ] {
+            assert_eq!(cpu.step(&mut bus), 2);
+            assert_eq!((cpu.a, cpu.p), (a, p));
+        }
+    }
+
+    #[test]
+    fn compare_and_axs_ignore_carry_and_preserve_overflow() {
+        let mut cpu = Cpu::power();
+        for (a, x, p) in retroflux_cpu::byte_cases([0, u8::MAX]) {
+            let result = a.wrapping_sub(x);
+            let flags = (p & !(C | N | Z)) | zn(result) | u8::from(a >= x);
+            cpu.a = a;
+            cpu.p = p;
+            cpu.cmp_reg(a, x);
+            assert_eq!((cpu.a, cpu.p), (a, flags), "CMP {a} - {x} p={p}");
+            cpu.x = 0xff;
+            cpu.p = p;
+            cpu.axs(x);
+            assert_eq!(
+                (cpu.a, cpu.x, cpu.p),
+                (a, result, flags),
+                "AXS {a} - {x} p={p}"
+            );
+        }
+    }
+
+    #[test]
+    fn shifts_and_rotates_use_the_outgoing_bit_for_carry() {
+        let (mut cpu, mut bus) = boot(&[0]);
+        for a in 0..=u8::MAX {
+            for p in [0, C, !C, u8::MAX] {
+                let carry = p & C;
+                for (op, result, outgoing) in [
+                    (0x0a, a.wrapping_mul(2), a >= 128),
+                    (0x2a, a.wrapping_mul(2) + carry, a >= 128),
+                    (0x4a, a / 2, a & 1 != 0),
+                    (0x6a, a / 2 + 128 * carry, a & 1 != 0),
+                ] {
+                    bus.ram[0x8000] = op;
+                    cpu.pc = 0x8000;
+                    cpu.a = a;
+                    cpu.p = p;
+                    assert_eq!(cpu.step(&mut bus), 2);
+                    let flags = (p & !(C | N | Z)) | zn(result) | u8::from(outgoing);
+                    assert_eq!((cpu.a, cpu.p), (result, flags), "${op:02x} a={a} p={p}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_branch_selectors_test_only_their_flag_in_both_directions() {
+        for (clear, set, flag) in [
+            (0x10, 0x30, N),
+            (0x50, 0x70, V),
+            (0x90, 0xb0, C),
+            (0xd0, 0xf0, Z),
+        ] {
+            for (op, taken_flags) in [(clear, !flag), (set, flag)] {
+                for (p, target, cycles) in [(taken_flags, 0x7fff, 4), (!taken_flags, 0x8002, 2)] {
+                    let (mut cpu, mut bus) = boot(&[op, 0xfd]);
+                    cpu.p = p;
+                    assert_eq!(cpu.step(&mut bus), cycles, "${op:02x} p={p}");
+                    assert_eq!((cpu.pc, cpu.p, bus.ticks), (target, p, 2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tsx_sets_zn_but_txs_preserves_all_flags() {
+        for value in [0, 0x7f, 0x80, 0xff] {
+            let (mut cpu, mut bus) = boot(&[0x9a, 0xba]);
+            cpu.x = value;
+            cpu.s = !value;
+            cpu.p = u8::MAX;
+            assert_eq!(cpu.step(&mut bus), 2);
+            assert_eq!((cpu.x, cpu.s, cpu.p), (value, value, u8::MAX));
+            cpu.x = !value;
+            assert_eq!(cpu.step(&mut bus), 2);
+            assert_eq!((cpu.x, cpu.s, cpu.p), (value, value, !(Z | N) | zn(value)));
+        }
+    }
+
+    #[test]
+    fn unofficial_composites_write_old_then_modified_byte_and_use_the_result() {
         for (base, memory, a, flags) in [
             (0x00, 2, 0x42, C),        // SLO
             (0x20, 2, 2, C),           // RLA
@@ -717,19 +766,33 @@ mod tests {
             (0xc0, 0x80, 0x42, N),     // DCP
             (0xe0, 0x82, 0xbf, N | V), // ISB
         ] {
-            for (mode, address) in [(7, 0x20), (3, 0x1234), (0x13, 0x1237), (0x1b, 0x1223)] {
+            for (mode, address, cycles) in [
+                (0x03, 0x1234, 8),
+                (0x07, 0x20, 5),
+                (0x0f, 0x1220, 6),
+                (0x13, 0x1237, 8),
+                (0x17, 0x22, 6),
+                (0x1b, 0x1223, 7),
+                (0x1f, 0x1222, 7),
+            ] {
                 let op = base | mode;
                 let (mut cpu, mut bus) = boot(&[op, 0x20, 0x12]);
                 cpu.a = 0x42;
                 cpu.x = 2;
                 cpu.y = 3;
-                cpu.p &= !C;
+                cpu.p = I | D;
                 bus.load(0x20, &[0x34, 0x12, 0x34, 0x12]);
                 bus.ram[address] = 0x81;
-                cpu.step(&mut bus);
+                assert_eq!(u64::from(cpu.step(&mut bus)), cycles, "${op:02x}");
+                let addr = address as u16;
                 assert_eq!(
-                    (bus.ram[address], cpu.a, cpu.p & (N | V | Z | C)),
-                    (memory, a, flags),
+                    bus.writes,
+                    [(addr, 0x81, cycles), (addr, memory, cycles)],
+                    "${op:02x}"
+                );
+                assert_eq!(
+                    (bus.ram[address], cpu.a, cpu.p),
+                    (memory, a, I | D | flags),
                     "${op:02x}"
                 );
             }

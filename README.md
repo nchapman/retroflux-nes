@@ -5,7 +5,7 @@
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
 `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/e06995439b1b34cd99218abf67a425bdcdecceb3/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/5f0edbb64e400f819bf04ff0456f3364cce81fd8/CORE_SDK.md),
 and `libretro/` exports the same implementation; `tests/parity.rs` runs both
 side by side. No ROM or reference is required for `mise run check`.
 
@@ -21,12 +21,18 @@ mise run build:export
 ```
 
 Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
-builds the pinned release with Cargo and caches it across projects. No global
-install or sibling checkout is needed. For a trusted development build, set
+builds the pinned release with Cargo and caches it across projects. The SDK
+and Lab pin `5f0edbb` is local: Cargo needs the revision cached or a trusted
+local Retroflux checkout configured as its Git source. To use a trusted
+development build of Lab, set
 `RETROFLUX_LAB` to its executable path.
 
 CI runs the three ROM-free gates above. `check` includes synthetic native/export
-parity tests. `doctor:public` checks project metadata and public pins, not
+parity tests. A rejected snapshot leaves the native session and libretro
+export playable with live battery data intact. The generic `LibretroSession`
+loader still stops on rejection, so `tools/export-host/tests/restore.rs`
+checks recovery directly through the built library's C entry points.
+`doctor:public` checks project metadata and public pins, not
 private files or emulator behavior. `build:export` builds the locked release
 workspace. Keep `Cargo.lock` committed.
 See [quality checks](docs/quality.md) for coverage, dependency audits,
@@ -40,9 +46,7 @@ retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --f
 See [v0.1 release preparation](RELEASE.md) for the original test cartridge,
 export checks, RetroArch metadata and remaining distribution gates.
 
-This development branch uses checked CPU decoders. The SDK and Lab pin
-`e069954` is local: Cargo needs the revision cached or a trusted local
-Retroflux checkout configured as its Git source.
+This development branch uses checked CPU decoders.
 
 ## Release preflight
 

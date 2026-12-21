@@ -1,0 +1,102 @@
+//! Probe the built cdylib directly: the general-purpose LibretroSession
+//! stops after a rejected restore because arbitrary cores may mutate on error.
+
+#[path = "../../../tests/support/counter.rs"]
+mod counter;
+#[path = "../../../tests/support/export.rs"]
+mod export;
+
+use retroflux_libretro_export::sys;
+use std::ffi::c_void;
+use std::ptr;
+
+extern "C" fn environment(command: u32, _: *mut c_void) -> bool {
+    command == sys::RETRO_ENVIRONMENT_SET_PIXEL_FORMAT
+}
+
+extern "C" fn poll() {}
+extern "C" fn input(_: u32, _: u32, _: u32, _: u32) -> i16 {
+    0
+}
+extern "C" fn video(_: *const c_void, _: u32, _: u32, _: usize) {}
+extern "C" fn audio(_: *const i16, frames: usize) -> usize {
+    frames
+}
+
+#[test]
+fn rejected_snapshot_keeps_the_export_playable() {
+    let rom = counter::counter_rom();
+    let game = sys::retro_game_info {
+        path: ptr::null(),
+        data: rom.as_ptr().cast(),
+        size: rom.len(),
+        meta: ptr::null(),
+    };
+    // SAFETY: This test alone owns the workspace-built library on this thread.
+    // Signatures follow the pinned libretro ABI. The callbacks and game bytes
+    // outlive all calls; state buffers are disjoint from the core. Access the
+    // checked save window only between calls, before unload.
+    unsafe {
+        let library = libloading::Library::new(export::build_export()).unwrap();
+        macro_rules! bind {
+            ($($name:ident($($arg:ty),*) $(-> $result:ty)?;)+) => {$(
+                let $name = library.get::<unsafe extern "C" fn($($arg),*) $(-> $result)?>(
+                    stringify!($name).as_bytes(),
+                ).unwrap();
+            )+};
+        }
+        bind! {
+            retro_set_environment(sys::retro_environment_t);
+            retro_set_input_poll(sys::retro_input_poll_t);
+            retro_set_input_state(sys::retro_input_state_t);
+            retro_set_video_refresh(sys::retro_video_refresh_t);
+            retro_set_audio_sample_batch(sys::retro_audio_sample_batch_t);
+            retro_init();
+            retro_load_game(*const sys::retro_game_info) -> bool;
+            retro_run();
+            retro_serialize_size() -> usize;
+            retro_serialize(*mut c_void, usize) -> bool;
+            retro_unserialize(*const c_void, usize) -> bool;
+            retro_get_memory_size(u32) -> usize;
+            retro_get_memory_data(u32) -> *mut c_void;
+            retro_unload_game();
+            retro_deinit();
+        }
+        retro_set_environment(Some(environment));
+        retro_set_input_poll(Some(poll));
+        retro_set_input_state(Some(input));
+        retro_set_video_refresh(Some(video));
+        retro_set_audio_sample_batch(Some(audio));
+        retro_init();
+        assert!(retro_load_game(&game));
+        let capture = || {
+            let mut bytes = vec![0u8; retro_serialize_size()];
+            assert!(!bytes.is_empty());
+            assert!(retro_serialize(bytes.as_mut_ptr().cast(), bytes.len()));
+            bytes
+        };
+        let mut bad = capture();
+        // NROM v1 ends in frame_done: reject after decoding RAM from power-on.
+        *bad.last_mut().unwrap() = 2;
+        for _ in 0..6 {
+            retro_run();
+        }
+        let live = capture();
+        assert_eq!(retro_get_memory_size(sys::RETRO_MEMORY_SAVE_RAM), 8192);
+        let save = retro_get_memory_data(sys::RETRO_MEMORY_SAVE_RAM).cast::<u8>();
+        assert!(!save.is_null());
+        assert_eq!(*save, 2);
+        *save = 41; // frontend save newer than either snapshot
+        assert!(!retro_unserialize(bad.as_ptr().cast(), bad.len()));
+        assert!(capture() == live);
+        assert_eq!(*save, 41);
+        retro_run();
+        assert_eq!(
+            *save, 42,
+            "the running cartridge increments live battery RAM"
+        );
+        assert!(capture() != live);
+        retro_unload_game();
+        retro_deinit();
+    }
+}

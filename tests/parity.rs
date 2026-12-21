@@ -103,12 +103,22 @@ fn export_matches_native_through_input_reset_snapshots_and_battery() {
     assert_eq!(p.counter(), 255);
     p.frames(161, 1);
     assert_eq!(p.counter(), 0, "the count wraps");
-    // Both sides refuse a corrupt snapshot. A refused restore ends the session,
-    // so there is nothing left to close afterwards; the machine-level test
-    // covers what a refusal leaves behind.
-    let mut trailing = checkpoint.clone();
+
+    // A late decode error leaves the native session in lockstep with the
+    // untouched export, including the next frame's inputs and battery writes.
+    let live = p.native.capture_state().unwrap();
+    let mut malformed = checkpoint.clone();
+    *malformed.last_mut().unwrap() = 2; // invalid frame_done flag
+    assert!(p.native.restore_state(&malformed).is_err());
+    let mut trailing = live.clone();
     trailing.push(0);
     assert!(p.native.restore_state(&trailing).is_err());
+    assert!(p.native.capture_state().unwrap() == live);
+    p.frame(pads(162));
+    assert_eq!(p.counter(), 1);
+
+    // The generic libretro loader stops on rejection even for atomic cores.
+    // tools/export-host/tests/restore.rs checks continuation via the raw ABI.
     let mut foreign = checkpoint;
     foreign[0] = 0;
     assert!(

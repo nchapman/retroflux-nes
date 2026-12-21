@@ -110,6 +110,9 @@ impl Emulator for Core {
         supports_no_content: false,
     };
 
+    // Machine::restore decodes into an owned clone. Even non-serialized
+    // adapter state (including options_pending) changes only on success.
+    const ATOMIC_RESTORE: bool = true;
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = options::INPUTS;
     const OPTIONS: &'static [CoreOption] = options::OPTIONS;
     const OPTION_METADATA: &'static [OptionMetadata] = options::METADATA;

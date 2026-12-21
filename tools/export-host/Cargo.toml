@@ -8,8 +8,8 @@ publish.workspace = true
 [dependencies]
 retroflux-libretro.workspace = true
 
-# The workspace lints, except that opening the export is the one trusted
-# `unsafe` step: the emulator workspace keeps `unsafe` and lint exceptions out
+# The workspace lints, except that loading and testing the export use the
+# trusted libretro ABI: the emulator workspace keeps `unsafe` and lint exceptions out
 # of `src`, `tests` and `libretro/src`, so the decision lives in this crate.
 [lints.rust]
 unsafe_code = "allow"
@@ -24,3 +24,7 @@ debug_assert_with_mut_call = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[dev-dependencies]
+libloading = "0.9"
+retroflux-libretro-export.workspace = true

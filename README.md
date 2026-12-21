@@ -1,6 +1,6 @@
 # retroflux-nes
 
-[Download v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0) · [Core installation](RELEASE.md)
+[Source v0.2.0](https://github.com/nchapman/retroflux-nes/tree/v0.2.0) · [Binaries v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0) · [Core installation](RELEASE.md)
 
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
@@ -21,10 +21,8 @@ mise run build:export
 ```
 
 Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
-builds the pinned release with Cargo and caches it across projects. The SDK
-and Lab pin `5f0edbb` is local: Cargo needs the revision cached or a trusted
-local Retroflux checkout configured as its Git source. To use a trusted
-development build of Lab, set
+fetches revision `5f0edbb` from GitHub, builds it with Cargo and caches it
+across projects. To use a trusted development build of Lab, set
 `RETROFLUX_LAB` to its executable path.
 
 CI runs the three ROM-free gates above. `check` includes synthetic native/export
@@ -46,7 +44,7 @@ retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --f
 See [v0.1 release preparation](RELEASE.md) for the original test cartridge,
 export checks, RetroArch metadata and remaining distribution gates.
 
-This development branch uses checked CPU decoders.
+The core uses checked CPU decoders.
 
 ## Release preflight
 

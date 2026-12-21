@@ -1,6 +1,7 @@
 # Retroflux NES v0.1 release preparation
 
-**[Download v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0).**
+[Source v0.2.0](https://github.com/nchapman/retroflux-nes/tree/v0.2.0) is a source tag. See the [README](README.md) for build instructions.
+The downloads below are for **[v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0)**.
 Choose the ZIP for your operating system and CPU. Verify its SHA-256 using
 `SHA256SUMS-linux` for Linux or `SHA256SUMS-binaries` for macOS and Windows.
 Extract it into a new folder.

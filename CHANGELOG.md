@@ -1,6 +1,6 @@
 # Retroflux NES changelog
 
-## 0.2.0-rc.1 — unreleased
+## 0.2.0 — 2026-12-21
 
 - Reset the DMC rate timer and identify unsupported boards at load.
 - Reject invalid snapshots without ending the native or exported session.

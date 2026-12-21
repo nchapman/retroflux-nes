@@ -49,6 +49,50 @@ fn rejects_garbage() {
 }
 
 #[test]
+fn unsupported_mapper_reports_header_and_supported_ids() {
+    use retroflux_sdk::Emulator;
+
+    let mut rom = tiny_rom();
+    rom[6] = 0x90;
+    for (flags, mapper) in [(0, "mapper 9"), (0x08, "mapper 265")] {
+        rom[7] = flags;
+        rom[8] = 0x31;
+        let error = Core::load(Content::Bytes(&rom)).err().unwrap().to_string();
+        assert!(error.contains(mapper), "{error}");
+        assert_eq!(error.contains("submapper 3"), flags == 8, "{error}");
+        assert!(error.contains("0, 1, 2, 3, 4, 5, 7"), "{error}");
+    }
+}
+
+#[test]
+fn first_reset_reads_use_live_battery_and_new_input_on_both_ports() {
+    use retroflux_sdk::Button;
+
+    let mut rom = tiny_rom();
+    rom[6] |= 2;
+    let code = [
+        0xad, 0, 0x60, 0x85, 0, // $6000 -> $00
+        0xa9, 1, 0x8d, 0x16, 0x40, 0xa9, 0, 0x8d, 0x16, 0x40, // strobe
+        0xad, 0x16, 0x40, 0x29, 1, 0x85, 1, // P1 A -> $01
+        0xad, 0x17, 0x40, 0x29, 1, 0x85, 2, // P2 A -> $02
+        0x4c, 0x1d, 0x80, // spin until reset
+    ];
+    rom[16..][..code.len()].copy_from_slice(&code);
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let a = Button::A.control();
+    host.input.push([((0, a), 1)].into_iter().collect());
+    host.run_frames(1).unwrap();
+    assert_eq!(&host.session().system_ram()[..3], &[0, 1, 0]);
+    let checkpoint = host.capture_state().unwrap();
+    host.restore_save_ram(&vec![0x55; 8192]).unwrap();
+    host.restore_state(&checkpoint).unwrap();
+    host.reset().unwrap();
+    host.input.push([((1, a), 1)].into_iter().collect());
+    host.run_frames(1).unwrap();
+    assert_eq!(&host.session().system_ram()[..3], &[0x55, 0, 1]);
+}
+
+#[test]
 fn runs_frames_with_ntsc_geometry_and_audio() {
     let rom = tiny_rom();
     let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();

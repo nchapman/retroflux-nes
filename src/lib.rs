@@ -124,7 +124,13 @@ impl Emulator for Core {
             Content::None => return Err("the NES core requires a cartridge".into()),
         };
         let rom = rom::parse(bytes)?;
-        let machine = Machine::new(&rom)?;
+        let machine = Machine::new(&rom).map_err(|error| -> CoreError {
+            if rom.nes2 && matches!(error, rom::RomError::UnsupportedMapper(_)) {
+                format!("NES 2.0 submapper {}: {error}", rom.submapper).into()
+            } else {
+                error.into()
+            }
+        })?;
         let mut settings = Settings::default();
         for &(key, value) in options {
             settings.set(key, value)?;

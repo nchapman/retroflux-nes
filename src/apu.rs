@@ -283,6 +283,7 @@ impl Apu {
         self.dmc = 0;
         self.tnd_enabled = 0;
         self.dmc_format = 0;
+        self.dmc_period = i64::from(DMC_TABLE[0]);
         self.dmc_acc = 1;
         self.dmc_bits = 0;
         self.dmc_shift = 0;
@@ -1423,6 +1424,24 @@ mod tests {
         assert_eq!(run(0x00, 0x40), i64::from(0x40u8 << 1) * 16);
         assert_eq!(run(0x40, 0x40), 0, "bit 6 silences the DAC");
         assert_eq!(run(0x00, 0x00), 0, "as does zero data");
+    }
+
+    #[test]
+    fn dmc_restart_without_a_rate_write_uses_the_reset_rate() {
+        fn onset(previous_rate: u8) -> usize {
+            let mut apu = Apu::power();
+            write(&mut apu, 0x4010, previous_rate);
+            apu.reset();
+            // Enable a one-byte sample without rewriting $4010. All set bits
+            // raise the DAC as soon as the first byte reaches the shifter.
+            write(&mut apu, 0x4015, 0x10);
+            for ts in 1..=8_000 {
+                apu.sound_tick(1, ts, &mut |_| 0xff);
+            }
+            apu.frame_end(8_000, &mut |_| 0xff);
+            apu.samples.iter().position(|s| s.left != 0).unwrap()
+        }
+        assert_eq!(onset(15), onset(0));
     }
 
     #[test]

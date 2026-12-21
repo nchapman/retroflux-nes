@@ -72,6 +72,8 @@ use mmc3::Mmc3;
 use mmc5::Mmc5;
 pub(crate) use mmc5::Mmc5Slot;
 
+pub(crate) const SUPPORTED_MAPPERS: &[u16] = &[0, 1, 2, 3, 4, 5, 7];
+
 /// Work RAM a NES 2.0 header declares for MMC1 and MMC5: the work and save
 /// sizes together, in whole KiB between 8 and `max_kib`; none when unset.
 fn nes2_wram(rom: &Rom, max_kib: usize) -> usize {
@@ -215,7 +217,7 @@ impl Cartridge {
     /// for CHR ROM that is not a multiple of 8 KiB. The same size errors
     /// reject hand-built RAM declarations wider than the header can encode.
     pub fn new(rom: &Rom) -> Result<Self, crate::rom::RomError> {
-        if !matches!(rom.mapper, 0 | 1 | 2 | 3 | 4 | 5 | 7) {
+        if !SUPPORTED_MAPPERS.contains(&rom.mapper) {
             return Err(crate::rom::RomError::UnsupportedMapper(rom.mapper));
         }
         if rom.prg.len() < 0x4000 || !rom.prg.len().is_power_of_two() {

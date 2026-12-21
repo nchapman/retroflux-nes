@@ -71,7 +71,11 @@ impl std::fmt::Display for RomError {
             Self::Truncated => write!(f, "declared ROM sizes exceed the file"),
             Self::BadPrgSize => write!(f, "invalid PRG size"),
             Self::BadChrSize => write!(f, "invalid CHR size"),
-            Self::UnsupportedMapper(m) => write!(f, "mapper {m} is not supported"),
+            Self::UnsupportedMapper(m) => write!(
+                f,
+                "mapper {m} is not supported; supported mapper IDs: {:?}",
+                crate::board::SUPPORTED_MAPPERS
+            ),
         }
     }
 }

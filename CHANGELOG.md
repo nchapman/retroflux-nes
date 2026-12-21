@@ -1,5 +1,11 @@
 # Retroflux NES changelog
 
+## 0.2.0-rc.1 — unreleased
+
+- Reset the DMC rate timer and identify unsupported boards at load.
+- Reject invalid snapshots without ending the native or exported session.
+  Keep in-game battery saves separate from machine state.
+
 ## 0.1.0 — 2026-12-19
 
 - Native Nintendo Entertainment System core and libretro export, with battery saves

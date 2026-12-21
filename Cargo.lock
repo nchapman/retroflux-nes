@@ -935,7 +935,7 @@ source = "git+https://github.com/nchapman/retroflux.git?rev=5f0edbb64e400f819bf0
 
 [[package]]
 name = "retroflux-nes"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "blake3",
  "retroflux-audio",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-nes-export-host"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "libloading 0.9.1",
  "retroflux-libretro",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-nes-libretro"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "retroflux-libretro-export",
  "retroflux-nes",

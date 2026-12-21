@@ -77,6 +77,26 @@ saves were needed. All controller rows were checked against Lab's recording
 inspection. No idle tail was added: some victories and credits appear only
 if playback continues beyond the final recorded input.
 
+## Battery compatibility
+
+The separate [battery plan](compatibility/battery.json) uses a reviewed
+model recording of Kirby’s Adventure (MMC3). Keep the matching archive under
+the plan’s logical alias, recording and lock in `.retroflux/gameplay/battery/`.
+The original acceptance plans are unchanged. After `mise run build:export`:
+
+```sh
+mise run lab -- --local retroflux.local.toml suite run --suite battery
+mise run lab -- --local retroflux.local.toml suite saves --suite battery
+```
+
+At frame 1,530 Kirby is airborne against the right wall in Vegetable Valley.
+The candidate matched all 3,300 frames on video, audio and AV. The first
+save change at frame 4 tests initialization. To check later changes, run
+`suite transitions` on the explicit lock with `--reference` and `--candidate`,
+`--host-owned-saves --replay-memory system,save --checkpoint 690 --checkpoint 1350 --replay-length 1900`.
+Both windows exercised save ownership and full restore; cold reload matched
+changed RAM. This does not prove a cleared stage or a resumed game file.
+
 ## New AI trials
 
 Copy [the NTSC preset](presets/ntsc.json) into a new private directory with

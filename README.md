@@ -68,8 +68,9 @@ in order. It does not publish. For diagnosis, run these separately:
 - `mise run verify` builds and compares all 50 NTSC routes and 7 TAS movies.
 - `mise run verify:tas` builds and compares just the 7 movies.
 - `mise run verify:full` builds, runs the local doctor, verifies acceptance,
-  then checks reset and state restore across both suites. No frozen cartridge
-  declares battery storage; save persistence has synthetic coverage only.
+  then checks reset and state restore across both acceptance suites. Neither
+  contains a battery cartridge. Run the separate [battery compatibility
+  check](suites/gameplay/README.md#battery-compatibility) for real save RAM.
 
 Missing private inputs block release verification. Do not regenerate them or
 change pins. Record the revision, lock digests, counts and first difference;

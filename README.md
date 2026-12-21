@@ -5,7 +5,7 @@
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
 `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/19eada9736986bad05ca0400e7838cba22669ae2/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/e68ef87a23d675746b1d59c338a0769eaedf89bd/CORE_SDK.md),
 and `libretro/` exports the same implementation; `tests/parity.rs` runs both
 side by side. No ROM or reference is required for `mise run check`.
 
@@ -39,6 +39,10 @@ retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --f
 
 See [v0.1 release preparation](RELEASE.md) for the original test cartridge,
 export checks, RetroArch metadata and remaining distribution gates.
+
+This development branch uses checked CPU decoders. The SDK and Lab pin
+`e68ef87` is local: Cargo needs the revision cached or a trusted local
+Retroflux checkout configured as its Git source.
 
 ## Release preflight
 

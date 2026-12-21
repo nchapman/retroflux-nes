@@ -5,6 +5,9 @@
 //! page-cross / branch penalties are added during execution. Reset vector
 //! reads cost no cycles. Interrupt sequences add seven cycles and fold into
 //! the next instruction's sound hook.
+//!
+//! Control flow reference: FCEUmm fb919fb src/x6502.c and src/ops.h,
+//! both Copyright (C) 2002 Xodnizel, GPL-2.0-or-later.
 
 /// Bus operations the CPU performs. The machine implements this over RAM,
 /// registers, the PPU, the APU and the cartridge.
@@ -70,6 +73,12 @@ const CYC: [u8; 256] = [
     2,6,2,8,3,3,5,5,2,2,2,2,4,4,6,6,
     2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7,
 ];
+
+enum Interrupt {
+    Nmi,
+    Irq,
+    Brk,
+}
 
 /// The 2A03 register file and timing state.
 #[derive(Clone, Debug)]
@@ -164,36 +173,60 @@ impl Cpu {
         bus.read(0x0100 | self.s as u16, self.ts)
     }
 
-    fn interrupt(&mut self, bus: &mut impl Bus, vector: u16) {
-        self.ts += 7;
-        let pc = self.pc;
-        self.push(bus, (pc >> 8) as u8);
-        self.push(bus, pc as u8);
-        self.push(bus, (self.p & !B) | U);
+    fn push_pc(&mut self, bus: &mut impl Bus) {
+        let [hi, lo] = self.pc.to_be_bytes();
+        self.push(bus, hi);
+        self.push(bus, lo);
+    }
+
+    fn pull_pc(&mut self, bus: &mut impl Bus) -> u16 {
+        let lo = self.pull(bus);
+        let hi = self.pull(bus);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    fn load_vector(&mut self, bus: &mut impl Bus, vector: u16) {
+        let lo = bus.read(vector, self.ts);
+        let hi = bus.read(vector + 1, self.ts);
+        self.pc = u16::from_le_bytes([lo, hi]);
+    }
+
+    fn enter_interrupt(&mut self, bus: &mut impl Bus, source: Interrupt) {
+        let (vector, status) = match source {
+            Interrupt::Nmi => (0xfffa, self.p & !B),
+            Interrupt::Irq => (0xfffe, self.p & !B),
+            Interrupt::Brk => {
+                // The opcode already paid seven cycles. Skip the padding byte
+                // without a read and mark only the stacked copy of P.
+                self.pc = self.pc.wrapping_add(1);
+                (0xfffe, self.p | B)
+            }
+        };
+        self.push_pc(bus);
+        self.push(bus, status | U);
         self.p |= I;
-        let lo = bus.read(vector, self.ts) as u16;
-        let hi = bus.read(vector.wrapping_add(1), self.ts) as u16;
-        self.pc = lo | (hi << 8);
+        self.load_vector(bus, vector);
+    }
+
+    // Poll the live I flag at the step boundary. A delayed NMI needs a
+    // boundary even though it doesn't take the vector on this step.
+    #[inline]
+    fn needs_poll(&self) -> bool {
+        self.reset_pending
+            | self.nmi_delayed
+            | self.nmi_pending
+            | (self.irq_line & (self.p & I == 0))
     }
 
     pub(crate) fn can_idle(&self) -> bool {
-        !self.jammed
-            && !self.reset_pending
-            && !self.nmi_pending
-            && !self.nmi_delayed
-            && (!self.irq_line || self.p & I != 0)
+        !self.jammed && !self.needs_poll()
     }
 
     /// Execute one instruction (or interrupt), returning cycles consumed.
     #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
         let start = self.ts;
-        if (self.reset_pending
-            | self.nmi_delayed
-            | self.nmi_pending
-            | (self.irq_line & (self.p & I == 0)))
-            && self.service_interrupt(bus)
-        {
+        if self.needs_poll() && self.service_interrupt(bus) {
             return (self.ts - start) as u32;
         }
         let op = bus.opcode(self.pc, self.ts);
@@ -217,9 +250,7 @@ impl Cpu {
     #[inline(never)]
     fn service_interrupt(&mut self, bus: &mut impl Bus) -> bool {
         if self.reset_pending {
-            let lo = bus.read(0xfffc, self.ts) as u16;
-            let hi = bus.read(0xfffd, self.ts) as u16;
-            self.pc = lo | (hi << 8);
+            self.load_vector(bus, 0xfffc);
             self.p = I;
             self.jammed = false;
             // The reference's reset replaces every pending interrupt request.
@@ -232,15 +263,22 @@ impl Cpu {
             // Converted to a plain NMI request; the instruction still executes.
             self.nmi_delayed = false;
             self.nmi_pending = true;
-        } else if !self.jammed && self.nmi_pending {
-            self.nmi_pending = false;
-            self.interrupt(bus, 0xfffa);
-            return true;
-        } else if !self.jammed && self.irq_line && self.p & I == 0 {
-            self.interrupt(bus, 0xfffe);
-            return true;
+            return false;
         }
-        false
+        if self.jammed {
+            return false;
+        }
+        let source = if std::mem::take(&mut self.nmi_pending) {
+            Interrupt::Nmi
+        } else {
+            // The only remaining reason for needs_poll() is an unmasked IRQ.
+            debug_assert!(self.irq_line && self.p & I == 0);
+            Interrupt::Irq
+        };
+        // No sound hook until the handler's first opcode.
+        self.ts += 7;
+        self.enter_interrupt(bus, source);
+        true
     }
 
     #[inline(always)]
@@ -265,15 +303,22 @@ impl Cpu {
         self.ts += 255;
     }
 
-    fn branch(&mut self, bus: &mut impl Bus, cond: bool) {
+    fn branch_taken(&self, flag: usize, set: bool) -> bool {
+        let mask = [N, V, C, Z][flag];
+        (self.p & mask != 0) == set
+    }
+
+    fn branch_penalty(fallthrough: u16, target: u16) -> u64 {
+        1 + u64::from((fallthrough ^ target) & 0xff00 != 0)
+    }
+
+    fn branch(&mut self, bus: &mut impl Bus, flag: usize, set: bool) {
+        // Keep the operand read even on fall-through: it drives open bus.
         let disp = self.fetch(bus) as i8;
-        if cond {
-            self.ts += 1;
-            let old = self.pc;
-            self.pc = self.pc.wrapping_add(disp as u16);
-            if (old ^ self.pc) & 0x100 != 0 {
-                self.ts += 1;
-            }
+        if self.branch_taken(flag, set) {
+            let target = self.pc.wrapping_add_signed(i16::from(disp));
+            self.ts += Self::branch_penalty(self.pc, target);
+            self.pc = target;
         }
     }
 }
@@ -388,38 +433,13 @@ impl Cpu {
         self.set_zn(x);
     }
 
-    fn brk(&mut self, bus: &mut impl Bus) {
-        self.pc = self.pc.wrapping_add(1);
-        let pc = self.pc;
-        self.push(bus, (pc >> 8) as u8);
-        self.push(bus, pc as u8);
-        self.push(bus, self.p | B | U);
-        self.p |= I;
-        let lo = bus.read(0xfffe, self.ts) as u16;
-        let hi = bus.read(0xffff, self.ts) as u16;
-        self.pc = lo | (hi << 8);
-    }
-
     fn jsr(&mut self, bus: &mut impl Bus) {
         let lo = self.fetch(bus);
-        let pc = self.pc;
-        self.push(bus, (pc >> 8) as u8);
-        self.push(bus, pc as u8);
+        // The return address points at the high operand. Stack writes can
+        // alias it, so the second fetch must wait until after both pushes.
+        self.push_pc(bus);
         let hi = self.fetch(bus);
-        self.pc = (lo as u16) | ((hi as u16) << 8);
-    }
-
-    fn rti(&mut self, bus: &mut impl Bus) {
-        self.p = self.pull(bus);
-        let lo = self.pull(bus) as u16;
-        let hi = self.pull(bus) as u16;
-        self.pc = lo | (hi << 8);
-    }
-
-    fn rts(&mut self, bus: &mut impl Bus) {
-        let lo = self.pull(bus) as u16;
-        let hi = self.pull(bus) as u16;
-        self.pc = (lo | (hi << 8)).wrapping_add(1);
+        self.pc = u16::from_le_bytes([lo, hi]);
     }
 
     fn anc(&mut self, x: u8) {
@@ -463,6 +483,7 @@ mod tests {
     struct RamBus {
         ram: Vec<u8>,
         ticks: u32,
+        dma: u32,
         events: Vec<Event>,
         writes: Vec<(u16, u8, u64)>,
     }
@@ -472,6 +493,7 @@ mod tests {
             Self {
                 ram: vec![0; 65536],
                 ticks: 0,
+                dma: 0,
                 events: Vec::new(),
                 writes: Vec::new(),
             }
@@ -500,7 +522,7 @@ mod tests {
         fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
             self.events.push(Tick(cycles, ts));
             self.ticks += cycles;
-            0
+            std::mem::take(&mut self.dma)
         }
     }
 
@@ -1040,6 +1062,164 @@ mod tests {
     }
 
     #[test]
+    fn branch_reads_after_dma_and_charges_dma_and_penalties_at_the_next_hook() {
+        for (pc, p, disp, target, cycles) in [
+            (0x8000, Z, 0x80, 0x8002, 6), // BNE not taken
+            (0x8000, 0, 0x7f, 0x8081, 7),
+            (0xfffd, 0, 0x01, 0x0000, 8),
+            (0xfffe, 0, 0x80, 0xff80, 8),
+        ] {
+            let (mut cpu, mut bus) = boot(&[]);
+            cpu.pc = pc;
+            cpu.p = p;
+            bus.load(pc, &[0xd0, disp]);
+            bus.ram[target as usize] = 0xea;
+            bus.dma = 4;
+            assert_eq!(cpu.step(&mut bus), cycles);
+            assert_eq!((cpu.pc, cpu.hook_ts), (target, 2));
+            assert_eq!(cpu.step(&mut bus), 2);
+            assert_eq!(
+                bus.events,
+                [
+                    Read(pc, 0),
+                    Tick(2, 2),
+                    Read(pc + 1, 6),
+                    Read(target, u64::from(cycles)),
+                    Tick(cycles, u64::from(cycles + 2)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn jsr_fetches_high_byte_after_both_pushes_and_rts_wraps_the_return_address() {
+        let (mut cpu, mut bus) = boot(&[]);
+        cpu.pc = 0xfffd;
+        cpu.s = 0;
+        bus.load(0xfffd, &[0x20, 0x34, 0x12]);
+        bus.ram[0x1234] = 0x60;
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!((cpu.pc, cpu.s), (0x1234, 0xfe));
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!((cpu.pc, cpu.s), (0, 0));
+        assert_eq!(
+            bus.events,
+            [
+                Read(0xfffd, 0),
+                Tick(6, 6),
+                Read(0xfffe, 6),
+                Write(0x100, 0xff, 6),
+                Write(0x1ff, 0xff, 6),
+                Read(0xffff, 6),
+                Read(0x1234, 6),
+                Tick(6, 12),
+                Read(0x1ff, 12),
+                Read(0x100, 12),
+            ]
+        );
+    }
+
+    #[test]
+    fn brk_skips_padding_and_rti_restores_the_exact_stacked_status() {
+        let (mut cpu, mut bus) = boot(&[0x00, 0x42, 0xea]);
+        bus.load(0xfffe, &[0x34, 0x92]);
+        bus.ram[0x9234] = 0x40;
+        cpu.p = D | C;
+        cpu.s = 1;
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!((cpu.pc, cpu.p, cpu.s), (0x9234, D | C | I, 0xfe));
+        cpu.irq_line = true;
+        assert!(cpu.can_idle(), "BRK masks the pending IRQ");
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!((cpu.pc, cpu.p, cpu.s), (0x8002, 0x39, 1));
+        assert!(!cpu.can_idle());
+        assert_eq!(
+            bus.events,
+            [
+                Read(0x8000, 0),
+                Tick(7, 7),
+                Write(0x101, 0x80, 7),
+                Write(0x100, 2, 7),
+                Write(0x1ff, 0x39, 7),
+                Read(0xfffe, 7),
+                Read(0xffff, 7),
+                Read(0x9234, 7),
+                Tick(6, 13),
+                Read(0x1ff, 13),
+                Read(0x100, 13),
+                Read(0x101, 13),
+            ]
+        );
+        assert_eq!(cpu.step(&mut bus), 7, "RTI unmasks IRQ at the next poll");
+        assert_eq!(bus.ram[0x1ff], 0x29, "hardware entry clears stacked B");
+    }
+
+    #[test]
+    fn delayed_nmi_beats_irq_and_the_handler_hook_includes_branch_and_entry_cycles() {
+        let (mut cpu, mut bus) = boot(&[0xd0, 0xfd]); // BNE $7fff
+        cpu.p = B | C;
+        cpu.irq_line = true;
+        cpu.nmi_delayed = true;
+        bus.load(0xfffa, &[0x34, 0x92]);
+        bus.load(0xfffe, &[0x78, 0x96]);
+        bus.ram[0x9234] = 0x40;
+        assert!(!cpu.can_idle());
+        assert_eq!(cpu.step(&mut bus), 4);
+        assert!(!cpu.can_idle());
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!((cpu.pc, cpu.ts, cpu.hook_ts), (0x9234, 11, 2));
+        assert!(cpu.can_idle());
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!((cpu.pc, cpu.p), (0x7fff, 0x21));
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(cpu.pc, 0x9678);
+        assert_eq!(
+            bus.events,
+            [
+                Read(0x8000, 0),
+                Tick(2, 2),
+                Read(0x8001, 2),
+                Write(0x1fd, 0x7f, 11),
+                Write(0x1fc, 0xff, 11),
+                Write(0x1fb, 0x21, 11),
+                Read(0xfffa, 11),
+                Read(0xfffb, 11),
+                Read(0x9234, 11),
+                Tick(15, 17),
+                Read(0x1fb, 17),
+                Read(0x1fc, 17),
+                Read(0x1fd, 17),
+                Write(0x1fd, 0x7f, 24),
+                Write(0x1fc, 0xff, 24),
+                Write(0x1fb, 0x21, 24),
+                Read(0xfffe, 24),
+                Read(0xffff, 24),
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_stops_before_the_deadline_and_preserves_branch_lag_across_irq_entry() {
+        let code = [0xd0, 0xfe]; // BNE $80fe across a page boundary
+        let (mut cpu, mut bus) = boot(&[]);
+        bus.load(0x80fe, &code);
+        bus.load(0xfffe, &[0x34, 0x92]);
+        bus.ram[0x9234] = 0xea;
+        cpu.pc = 0x80fe;
+        cpu.p = 0;
+        let mut open = 0;
+        assert!(cpu.can_idle());
+        assert!(cpu.skip_idle(&code, &[0; 2048], &mut open, 12, None));
+        assert_eq!((cpu.ts, cpu.hook_ts, open), (8, 6, 0xfe));
+        // The machine has advanced sound to hook_ts for the folded steps.
+        cpu.irq_line = true;
+        assert!(!cpu.can_idle());
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(bus.events.last(), Some(&Tick(11, 17)));
+    }
+
+    #[test]
     fn delayed_nmi_lets_one_instruction_run_first() {
         let (mut cpu, mut bus) = boot(&[0xea, 0xea]);
         bus.ram[0xfffa] = 0x00;
@@ -1152,6 +1332,7 @@ mod tests {
         let (mut cpu, mut bus) = boot(&[0x02, 0xea]);
         assert_eq!(cpu.step(&mut bus), 257);
         assert_eq!(cpu.pc, 0x8000, "the opcode is fetched again");
+        assert!(!cpu.can_idle(), "jammed refetches cannot be batched");
         cpu.nmi_pending = true;
         cpu.irq_line = true;
         cpu.p &= !I;

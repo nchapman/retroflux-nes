@@ -1,6 +1,6 @@
 //! Whole iterations of read-only loops in immutable PRG.
 
-use super::{C, CYC, Cpu, N, V, Z};
+use super::{CYC, Cpu};
 
 impl Cpu {
     /// Called at a loop head with no interrupt pending. The caller guarantees
@@ -46,12 +46,11 @@ impl Cpu {
                 let Some(cycles) = next.idle_read(&code[..read], ram, status) else {
                     return false;
                 };
-                let flag = [N, V, C, Z][usize::from(branch >> 6)];
-                if (next.p & flag != 0) != (branch & 0x20 != 0) {
+                if !next.branch_taken(usize::from(branch >> 6), branch & 0x20 != 0) {
                     return false;
                 }
                 let fallthrough = self.pc.wrapping_add(read as u16 + 2);
-                let extra = 1 + u64::from((fallthrough ^ self.pc) & 0x100 != 0);
+                let extra = Self::branch_penalty(fallthrough, self.pc);
                 (cycles + 2 + extra, extra, disp)
             }
         };
@@ -77,7 +76,7 @@ impl Cpu {
         } else {
             value
         };
-        let penalty = 1 + u64::from((self.pc.wrapping_add(3) ^ self.pc) & 0x100 != 0);
+        let penalty = Self::branch_penalty(self.pc.wrapping_add(3), self.pc);
         let period = 4 + penalty;
         // Starting from zero takes a full 256 iterations.
         let count = (budget / period).min(u64::from(remaining.wrapping_sub(1)));

@@ -3,7 +3,7 @@
 //! both Copyright (C) 2002 Xodnizel, GPL-2.0-or-later.
 
 use super::Mode::{Abs, AbsX, AbsY, Imm, IndirectX, IndirectY, Zp, ZpX, ZpY};
-use super::{B, Bus, C, Cpu, D, I, Mode, Modify, N, U, V, Z};
+use super::{B, Bus, C, Cpu, D, I, Interrupt, Mode, Modify, U, V};
 
 const SHIFT: [Modify; 4] = [Modify::Asl, Modify::Rol, Modify::Lsr, Modify::Ror];
 const STEP: [Modify; 2] = [Modify::Dec, Modify::Inc];
@@ -54,16 +54,16 @@ impl Cpu {
             Stx("1000 a:r1 110") => self.write_op(bus, DIRECT[a], self.x),
             StxZpY(0x96) => self.write_op(bus, ZpY, self.x),
 
-            Brk(0x00) => self.brk(bus),
+            Brk(0x00) => self.enter_interrupt(bus, Interrupt::Brk),
             Jsr(0x20) => self.jsr(bus),
-            Rti(0x40) => self.rti(bus),
-            Rts(0x60) => self.rts(bus),
+            Rti(0x40) => {
+                self.p = self.pull(bus);
+                self.pc = self.pull_pc(bus);
+            }
+            Rts(0x60) => self.pc = self.pull_pc(bus).wrapping_add(1),
             Jmp(0x4c) => self.pc = self.abs(bus),
             JmpIndirect(0x6c) => self.jmp_indirect(bus),
-            Branch("flag:r2 set:bool 10000") => {
-                let mask = [N, V, C, Z][flag];
-                self.branch(bus, (self.p & mask != 0) == set);
-            }
+            Branch("flag:r2 set:bool 10000") => self.branch(bus, flag, set),
             Php(0x08) => self.push(bus, self.p | B | U),
             Plp(0x28) => self.p = self.pull(bus),
             Pha(0x48) => self.push(bus, self.a),

@@ -5,7 +5,9 @@ The SDK adapter in `src/lib.rs` maps `src/options.rs` onto the machine in
 `src/board.rs` owns the cartridge and mapper dispatch, not the CPU scheduler.
 `src/rom.rs` parses images; `src/snapshot.rs` handles state encoding.
 Keep host battery bytes separate from volatile mapper RAM. The NROM benchmark
-increments zero-page RAM with rendering both enabled and disabled.
+increments zero-page RAM with rendering both enabled and disabled. The
+`nrom/cpu-indexed` probe keeps rendering off and branches through a page
+of indexed read-modify-writes, storing transformed bytes in a second page.
 
 The `retroflux-state` cursors encode v1 directly into the SDK buffer. Keep
 field order, 64-bit little-endian indices and MMC5 open-slot padding stable.

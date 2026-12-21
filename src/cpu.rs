@@ -369,11 +369,8 @@ impl Cpu {
     }
 
     fn bit(&mut self, x: u8) {
-        self.p &= !(Z | V | N);
-        if x & self.a == 0 {
-            self.p |= Z;
-        }
-        self.p |= x & (V | N);
+        let (nv, zero) = bit_flags(self.a, x);
+        self.p = (self.p & !(Z | V | N)) | nv | if zero { Z } else { 0 };
     }
 
     #[inline(always)]
@@ -468,6 +465,12 @@ impl Cpu {
     }
 }
 
+// BIT copies N and V directly from memory; only Z sees the masked byte.
+fn bit_flags<W: Word<Bits = u8> + Clone>(a: W, operand: W) -> (W, W::Flag) {
+    let nv = operand.clone() & W::constant(N | V);
+    (nv, (a & operand).is_zero())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +488,6 @@ mod tests {
         ticks: u32,
         dma: u32,
         events: Vec<Event>,
-        writes: Vec<(u16, u8, u64)>,
     }
 
     impl RamBus {
@@ -495,7 +497,6 @@ mod tests {
                 ticks: 0,
                 dma: 0,
                 events: Vec::new(),
-                writes: Vec::new(),
             }
         }
         fn load(&mut self, addr: u16, code: &[u8]) {
@@ -516,7 +517,6 @@ mod tests {
         }
         fn write(&mut self, addr: u16, value: u8, ts: u64) {
             self.events.push(Write(addr, value, ts));
-            self.writes.push((addr, value, ts));
             self.ram[addr as usize] = value;
         }
         fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
@@ -618,6 +618,40 @@ mod tests {
     }
 
     #[test]
+    fn bit_copies_memory_sign_and_overflow_even_when_the_masked_byte_is_zero() {
+        use retroflux_cpu::record::Expr;
+
+        let (nv, zero) = bit_flags(Expr::Input(0), Expr::Input(1));
+        for (op, addr, next, cycles) in [(0x24, 0xff, 0x8002, 3), (0x2c, 0x12ff, 0x8003, 4)] {
+            let (mut cpu, mut bus) = boot(&[op, 0xff, 0x12]);
+            for (a, operand, p) in retroflux_cpu::byte_cases([0, u8::MAX]) {
+                bus.events.clear();
+                bus.ram[addr] = operand;
+                cpu.pc = 0x8000;
+                cpu.a = a;
+                cpu.p = p;
+                let elapsed = cpu.step(&mut bus);
+
+                let expected_nv = [0, V, N, N | V][usize::from(operand >> 6)];
+                let expected_z = zn(a & operand) & Z;
+                let expected_p = (p & !(N | V | Z)) | expected_nv | expected_z;
+                assert_eq!(
+                    (cpu.a, cpu.p, cpu.pc, elapsed),
+                    (a, expected_p, next, cycles),
+                    "BIT ${op:02x} a={a:02x} operand={operand:02x} p={p:02x} {:?}",
+                    bus.events
+                );
+                let read = |i| [a, operand][i];
+                assert_eq!(
+                    (nv.eval(read), zero.eval(read)),
+                    (expected_nv, expected_z != 0),
+                    "recorded BIT a={a:02x} operand={operand:02x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shifts_and_rotates_use_the_outgoing_bit_for_carry() {
         let (mut cpu, mut bus) = boot(&[0]);
         for a in 0..=u8::MAX {
@@ -704,10 +738,11 @@ mod tests {
                 bus.ram[address] = 0x81;
                 assert_eq!(u64::from(cpu.step(&mut bus)), cycles, "${op:02x}");
                 let addr = address as u16;
-                assert_eq!(
-                    bus.writes,
-                    [(addr, 0x81, cycles), (addr, memory, cycles)],
-                    "${op:02x}"
+                let writes = bus.events.iter().filter(|event| matches!(event, Write(..)));
+                assert!(
+                    writes.eq(&[Write(addr, 0x81, cycles), Write(addr, memory, cycles)]),
+                    "${op:02x} {:?}",
+                    bus.events
                 );
                 assert_eq!(
                     (bus.ram[address], cpu.a, cpu.p),
@@ -761,14 +796,24 @@ mod tests {
                 0x00 | 0x08 | 0x20 | 0x48 => 1, // BRK, PHP, JSR, PHA
                 _ => u32::from(accesses == 1),
             };
-            assert_eq!(bus.ticks, accesses + internal, "base ${op:02x}");
-            let extra = match op {
-                0x10 | 0x50 | 0x90 | 0xd0 => 1, // taken with reset flags
+            assert_eq!(
+                bus.ticks,
+                accesses + internal,
+                "base ${op:02x}: {cpu:?} {:?}",
+                bus.events
+            );
+            let (extra, jammed) = match op {
+                0x10 | 0x50 | 0x90 | 0xd0 => (1, false), // taken with reset flags
                 0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xb2 | 0xd2
-                | 0xf2 => 255,
-                _ => 0,
+                | 0xf2 => (255, true), // KIL
+                _ => (0, false),
             };
-            assert_eq!(cycles, bus.ticks + extra, "penalty ${op:02x}");
+            assert_eq!(
+                (cycles, cpu.jammed),
+                (bus.ticks + extra, jammed),
+                "penalty/jam ${op:02x}: {cpu:?} {:?}",
+                bus.events
+            );
         }
     }
 

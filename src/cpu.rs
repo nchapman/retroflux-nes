@@ -33,10 +33,12 @@ pub trait Bus {
     fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32;
 }
 
+mod addressing;
 mod dispatch;
 mod idle;
 
 use crate::snapshot::snapshot_record;
+use addressing::{Access, Mode};
 use retroflux_cpu::Word;
 
 const C: u8 = 0x01;
@@ -255,76 +257,12 @@ impl Cpu {
         word
     }
 
-    fn zp(&mut self, bus: &mut impl Bus) -> u16 {
-        self.fetch(bus) as u16
-    }
-
-    fn zpi(&mut self, bus: &mut impl Bus, index: u8) -> u16 {
-        let base = self.fetch(bus);
-        bus.read(base as u16, self.ts);
-        base.wrapping_add(index) as u16
-    }
-
-    /// Absolute indexed for reads: page cross adds a cycle and a dummy read.
-    fn abi_rd(&mut self, bus: &mut impl Bus, index: u8) -> u16 {
-        let base = self.abs(bus);
-        let addr = base.wrapping_add(index as u16);
-        if (addr ^ base) & 0x100 != 0 {
-            bus.read((addr & 0x00ff) | (base & 0xff00), self.ts);
-            self.ts += 1;
-        }
-        addr
-    }
-
-    /// Absolute indexed for writes/RMW: dummy read, no extra cycle.
-    fn abi_wr(&mut self, bus: &mut impl Bus, index: u8) -> u16 {
-        self.abi_base(bus, index).1
-    }
-
-    /// `abi_wr`, also returning the unindexed base for the unstable stores.
-    fn abi_base(&mut self, bus: &mut impl Bus, index: u8) -> (u16, u16) {
-        let base = self.abs(bus);
-        let addr = base.wrapping_add(index as u16);
-        bus.read((addr & 0x00ff) | (base & 0xff00), self.ts);
-        (base, addr)
-    }
-
     /// KIL: the reference charges the opcode plus 255 cycles and refetches it
     /// (the PC is left on the opcode); interrupts stay masked until reset.
     fn jam(&mut self) {
         self.jammed = true;
         self.pc = self.pc.wrapping_sub(1);
         self.ts += 255;
-    }
-
-    fn ix(&mut self, bus: &mut impl Bus) -> u16 {
-        let ptr = self.zpi(bus, self.x) as u8;
-        let lo = bus.read(ptr as u16, self.ts) as u16;
-        let hi = bus.read(ptr.wrapping_add(1) as u16, self.ts) as u16;
-        lo | (hi << 8)
-    }
-
-    fn iy_rd(&mut self, bus: &mut impl Bus) -> u16 {
-        let ptr = self.fetch(bus);
-        let lo = bus.read(ptr as u16, self.ts) as u16;
-        let hi = bus.read(ptr.wrapping_add(1) as u16, self.ts) as u16;
-        let base = lo | (hi << 8);
-        let addr = base.wrapping_add(self.y as u16);
-        if (addr ^ base) & 0x100 != 0 {
-            bus.read((addr & 0x00ff) | (base & 0xff00), self.ts);
-            self.ts += 1;
-        }
-        addr
-    }
-
-    fn iy_base(&mut self, bus: &mut impl Bus) -> (u16, u16) {
-        let ptr = self.fetch(bus);
-        let lo = bus.read(ptr as u16, self.ts) as u16;
-        let hi = bus.read(ptr.wrapping_add(1) as u16, self.ts) as u16;
-        let base = lo | (hi << 8);
-        let addr = base.wrapping_add(self.y as u16);
-        bus.read((addr & 0x00ff) | (base & 0xff00), self.ts);
-        (base, addr)
     }
 
     fn branch(&mut self, bus: &mut impl Bus, cond: bool) {
@@ -416,8 +354,8 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn rmw_mem(&mut self, bus: &mut impl Bus, mode: u8, kind: Modify, composite: bool) {
-        let addr = self.rmw_addr(mode, bus);
+    fn rmw_mem(&mut self, bus: &mut impl Bus, mode: Mode, kind: Modify, composite: bool) {
+        let addr = self.address(bus, mode, Access::Write);
         let x = bus.read(addr, self.ts);
         bus.write(addr, x, self.ts);
         let result = self.modify(kind, x);
@@ -448,43 +386,6 @@ impl Cpu {
     fn ldy(&mut self, x: u8) {
         self.y = x;
         self.set_zn(x);
-    }
-
-    fn store(&mut self, bus: &mut impl Bus, addr: u16, v: u8) {
-        bus.write(addr, v, self.ts);
-    }
-}
-
-impl Cpu {
-    /// Fetch an ALU operand by the `bbb` addressing field (read modes).
-    #[inline(always)]
-    fn alu_operand(&mut self, bbb: u8, bus: &mut impl Bus) -> u8 {
-        let addr = match bbb {
-            0 => self.ix(bus),
-            1 => self.zp(bus),
-            2 => return self.fetch(bus),
-            3 => self.abs(bus),
-            4 => self.iy_rd(bus),
-            5 => self.zpi(bus, self.x),
-            6 => self.abi_rd(bus, self.y),
-            _ => self.abi_rd(bus, self.x),
-        };
-        bus.read(addr, self.ts)
-    }
-
-    /// RMW and store modes always perform the indexed dummy read.
-    #[inline(always)]
-    fn rmw_addr(&mut self, bbb: u8, bus: &mut impl Bus) -> u16 {
-        match bbb {
-            0 => self.ix(bus),
-            1 => self.zp(bus),
-            3 => self.abs(bus),
-            4 => self.iy_base(bus).1,
-            5 => self.zpi(bus, self.x),
-            6 => self.abi_wr(bus, self.y),
-            7 => self.abi_wr(bus, self.x),
-            _ => unreachable!("no immediate RMW or store"),
-        }
     }
 
     fn brk(&mut self, bus: &mut impl Bus) {
@@ -521,20 +422,6 @@ impl Cpu {
         self.pc = (lo | (hi << 8)).wrapping_add(1);
     }
 
-    fn jmp_indirect(&mut self, bus: &mut impl Bus) {
-        // JMP indirect with the $xxFF page-wrap bug
-        let ptr = self.abs(bus);
-        let lo = bus.read(ptr, self.ts) as u16;
-        let hi_addr = (ptr & 0xff00) | (ptr.wrapping_add(1) & 0x00ff);
-        let hi = bus.read(hi_addr, self.ts) as u16;
-        self.pc = lo | (hi << 8);
-    }
-
-    fn masked_store(&mut self, bus: &mut impl Bus, index: u8, value: u8) {
-        let (base, addr) = self.abi_base(bus, index);
-        self.store(bus, addr, value & ((base >> 8) as u8).wrapping_add(1));
-    }
-
     fn anc(&mut self, x: u8) {
         self.lda(self.a & x);
         self.set_carry(self.a.high_bit());
@@ -565,10 +452,18 @@ impl Cpu {
 mod tests {
     use super::*;
 
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Read(u16, u64),
+        Write(u16, u8, u64),
+        Tick(u32, u64),
+    }
+    use Event::{Read, Tick, Write};
+
     struct RamBus {
         ram: Vec<u8>,
         ticks: u32,
-        accesses: u32,
+        events: Vec<Event>,
         writes: Vec<(u16, u8, u64)>,
     }
 
@@ -577,7 +472,7 @@ mod tests {
             Self {
                 ram: vec![0; 65536],
                 ticks: 0,
-                accesses: 0,
+                events: Vec::new(),
                 writes: Vec::new(),
             }
         }
@@ -593,16 +488,17 @@ mod tests {
     }
 
     impl Bus for RamBus {
-        fn read(&mut self, addr: u16, _ts: u64) -> u8 {
-            self.accesses += 1;
+        fn read(&mut self, addr: u16, ts: u64) -> u8 {
+            self.events.push(Read(addr, ts));
             self.ram[addr as usize]
         }
         fn write(&mut self, addr: u16, value: u8, ts: u64) {
-            self.accesses += 1;
+            self.events.push(Write(addr, value, ts));
             self.writes.push((addr, value, ts));
             self.ram[addr as usize] = value;
         }
-        fn sound_tick(&mut self, cycles: u32, _ts: u64) -> u32 {
+        fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
+            self.events.push(Tick(cycles, ts));
             self.ticks += cycles;
             0
         }
@@ -614,6 +510,7 @@ mod tests {
         bus.reset_vector(0x8000);
         let mut cpu = Cpu::power();
         cpu.step(&mut bus); // service reset
+        bus.events.clear();
         (cpu, bus)
     }
 
@@ -830,15 +727,19 @@ mod tests {
         // and implied operations also have cycles with no guest bus callback.
         for op in 0..=u8::MAX {
             let (mut cpu, mut bus) = boot(&[op, 0, 0]);
-            bus.accesses = 0;
             let cycles = cpu.step(&mut bus);
+            let accesses = bus
+                .events
+                .iter()
+                .filter(|event| !matches!(event, Tick(..)))
+                .count() as u32;
             let internal = match op {
                 0x60 => 3,                      // RTS
                 0x28 | 0x40 | 0x68 => 2,        // PLP, RTI, PLA
                 0x00 | 0x08 | 0x20 | 0x48 => 1, // BRK, PHP, JSR, PHA
-                _ => u32::from(bus.accesses == 1),
+                _ => u32::from(accesses == 1),
             };
-            assert_eq!(bus.ticks, bus.accesses + internal, "base ${op:02x}");
+            assert_eq!(bus.ticks, accesses + internal, "base ${op:02x}");
             let extra = match op {
                 0x10 | 0x50 | 0x90 | 0xd0 => 1, // taken with reset flags
                 0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xb2 | 0xd2
@@ -958,6 +859,147 @@ mod tests {
         assert_eq!(cpu.pc, 0x8003);
         cpu.step(&mut bus); // LDA #$07
         assert_eq!(cpu.a, 7);
+    }
+
+    #[test]
+    fn indirect_y_wraps_the_pointer_and_charges_crossing_after_the_dummy_read() {
+        let (mut cpu, mut bus) = boot(&[0xb1, 0xff, 0xea]); // LDA ($ff),Y; NOP
+        cpu.y = 2;
+        bus.ram[0xff] = 0xff;
+        bus.ram[0] = 0xff;
+        bus.ram[1] = 0x42;
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!(cpu.a, 0x42);
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(
+            bus.events,
+            [
+                Read(0x8000, 0),
+                Tick(5, 5),
+                Read(0x8001, 5),
+                Read(0xff, 5),
+                Read(0, 5),
+                Read(0xff01, 5),
+                Read(1, 6),
+                Read(0x8002, 6),
+                Tick(3, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn indirect_x_indexes_before_reading_the_wrapped_pointer() {
+        let (mut cpu, mut bus) = boot(&[0x81, 0xfe]); // STA ($fe,X)
+        cpu.x = 1;
+        cpu.a = 0x37;
+        bus.ram[0xff] = 0x34;
+        bus.ram[0] = 0x12;
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!(
+            bus.events,
+            [
+                Read(0x8000, 0),
+                Tick(6, 6),
+                Read(0x8001, 6),
+                Read(0xfe, 6),
+                Read(0xff, 6),
+                Read(0, 6),
+                Write(0x1234, 0x37, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_page_y_dummies_at_the_base_before_wrapping() {
+        for op in [0xb6, 0xb7] {
+            // LDX, LAX
+            let (mut cpu, mut bus) = boot(&[op, 0xff]);
+            cpu.y = 3;
+            bus.ram[2] = 0x57;
+            assert_eq!(cpu.step(&mut bus), 4);
+            assert_eq!(cpu.x, 0x57);
+            assert_eq!(
+                bus.events,
+                [
+                    Read(0x8000, 0),
+                    Tick(4, 4),
+                    Read(0x8001, 4),
+                    Read(0xff, 4),
+                    Read(2, 4)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_indexed_rmw_always_dummies_before_read_and_both_writes() {
+        for (lo, dummy, addr) in [(0x10, 0x2011, 0x2011), (0xff, 0x2000, 0x2100)] {
+            let (mut cpu, mut bus) = boot(&[0xfe, lo, 0x20]); // INC abs,X
+            cpu.x = 1;
+            bus.ram[addr as usize] = 0x71;
+            assert_eq!(cpu.step(&mut bus), 7);
+            assert_eq!(
+                bus.events,
+                [
+                    Read(0x8000, 0),
+                    Tick(7, 7),
+                    Read(0x8001, 7),
+                    Read(0x8002, 7),
+                    Read(dummy, 7),
+                    Read(addr, 7),
+                    Write(addr, 0x71, 7),
+                    Write(addr, 0x72, 7)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_y_masked_store_uses_unindexed_page_after_dummy_read() {
+        let (mut cpu, mut bus) = boot(&[0x93, 0x20]); // AHX ($20),Y
+        cpu.x = 0xff;
+        cpu.a = 0xff;
+        cpu.y = 1;
+        bus.load(0x20, &[0xff, 0x12]);
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!(
+            bus.events,
+            [
+                Read(0x8000, 0),
+                Tick(6, 6),
+                Read(0x8001, 6),
+                Read(0x20, 6),
+                Read(0x21, 6),
+                Read(0x1200, 6),
+                Write(0x1300, 0x13, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_y_fetch_wraps_pc_and_reads_the_original_page_before_crossing() {
+        for op in [0xbe, 0xbf] {
+            // LDX, LAX
+            let (mut cpu, mut bus) = boot(&[]);
+            cpu.pc = 0xfffe;
+            cpu.y = 2;
+            bus.load(0xfffe, &[op, 0xff]);
+            bus.ram[0] = 0x20;
+            bus.ram[0x2101] = 0x74;
+            assert_eq!(cpu.step(&mut bus), 5);
+            assert_eq!((cpu.pc, cpu.x), (1, 0x74));
+            assert_eq!(
+                bus.events,
+                [
+                    Read(0xfffe, 0),
+                    Tick(4, 4),
+                    Read(0xffff, 4),
+                    Read(0, 4),
+                    Read(0x2001, 4),
+                    Read(0x2101, 5)
+                ]
+            );
+        }
     }
 
     #[test]

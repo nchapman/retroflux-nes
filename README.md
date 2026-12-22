@@ -5,7 +5,7 @@
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
 `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/5f0edbb64e400f819bf04ff0456f3364cce81fd8/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md),
 and `libretro/` exports the same implementation; `tests/parity.rs` runs both
 side by side. No ROM or reference is required for `mise run check`.
 
@@ -21,7 +21,7 @@ mise run build:export
 ```
 
 Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
-fetches revision `5f0edbb` from GitHub, builds it with Cargo and caches it
+fetches revision `b6e28c7` from GitHub, builds it with Cargo and caches it
 across projects. To use a trusted development build of Lab, set
 `RETROFLUX_LAB` to its executable path.
 
@@ -78,9 +78,8 @@ a case. For timing after correctness checks, see [bench](docs/PERFORMANCE.md).
 ## Core options
 
 Use the frontend's core options menu or pass these keys to the SDK's
-`NativeSession::load_with_options` and `set_option`. The defaults match the
-frozen NTSC routes. Settings belong to the host: reset and save-state
-restore don't change them.
+`NativeSession::load_with_options` and `set_option`. Settings belong to the host:
+reset and save-state restore don't change them.
 
 | Setting | Default | Other values |
 |---|---|---|
@@ -90,7 +89,17 @@ restore don't change them.
 | `retroflux_nes_sprite_limit` | `hardware` (8 per line) | `unlimited` (up to 64) |
 | `retroflux_nes_opposing_directions` | `allowed` | `neutral` |
 
-Changes apply on the next frame. If the frontend rejects a live video mode
+The startup-only `retroflux_nes_audio` option defaults to `bandlimited` in
+both the native SDK and libretro to reduce high-frequency foldback from
+pulse and noise.
+This is an original 192 kHz intermediate mix with a 64-tap low-pass before
+48 kHz output, not FCEUmm High or Very High. It adds about 0.16 ms of delay.
+Restore states with the mixer that created them. For states made with the
+previous default, select `reference` and reload the cartridge before
+restoring. The Lab NTSC mode explicitly selects `reference` for frozen
+replays; everyday audio is not expected to match FCEUmm byte for byte.
+
+Other changes apply on the next frame. If the frontend rejects a live video mode
 change, reload the cartridge with the new settings. Cropping hides eight
 lines each at the top and bottom. Unlimited sprites can reduce flicker but
 may expose graphics a game intended to hide; the hardware overflow flag

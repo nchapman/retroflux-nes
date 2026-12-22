@@ -55,10 +55,13 @@ jq '.io.registers[] | select(.writes.count > 0 and .reads.count == 0)' target/re
 
 Pinned Lab verifies the complete group and pipes the private workload to
 the [native runner](../examples/registers.rs). It rechecks input identities
-and plays every step from a fresh load using SDK defaults. No reference,
+and plays every step from a fresh load with `retroflux_nes_audio=reference`.
+All four native workload runners also accept legacy empty option lists as
+reference audio and reject any other overrides. Register reports list the
+actual SDK defaults and effective per-route overrides. No reference core,
 new recordings, external saves or decision server. Keep reports private:
 they include case and input identities. Use only successful output. The
-runner rejects incomplete rosters, option overrides, workloads over 256 KiB
+runner rejects incomplete rosters, workloads over 256 KiB
 and groups over 500,000 steps. Use trusted, immutable files: the runner
 preflights file sizes (64 MiB each) and limits ROMs to 64 MiB. Lab's ZIP
 and recording readers reopen paths; don't modify inputs during verification
@@ -82,7 +85,7 @@ line coverage gate. The `registers` feature is off in ordinary builds.
 
 ## Find the last writer of one CPU RAM byte
 
-Use a trusted, verified **single** route with default candidate options.
+Use a trusted, verified **single** route with the same reference audio settings.
 Replace `CASE_ID` with a public case in the selected suite. Pipe Lab's
 private export directly to the runner; don't publish workloads or reports.
 
@@ -121,11 +124,13 @@ sh tools/lab.sh suite workload --suite ntsc --case CASE_ID --json |
 The [driver](../tools/bench_compare.py) executes both revisions. Use Python
 3, Git and tar on an idle machine. The same [example](../examples/bench.rs)
 is built in separate release directories. The base must already pin a
-compatible SDK benchmark API. The driver alternates order and reports
+compatible SDK benchmark API and support the reference mixer option. The driver alternates order and reports
 median paired change (negative is faster), frame percentiles and slowest
 windows. Synthetic NROM cases warm up for 30 steps and time 600 more;
 recordings time every step from power-on. Replay accepts filtered NTSC
-workloads with the register runner's limits, ZIP selection and defaults.
+workloads with the register runner's limits, ZIP selection and mixer.
+Synthetic cases also select reference audio to keep historical digests
+comparable. These timings do not measure the band-limited default.
 
 Each SDK trial counts video/audio submissions during timing, then replays
 on a fresh machine to hash video, audio, AV modes, final state and battery.

@@ -31,6 +31,7 @@ const FRAME_DOTS: u64 = 89_342;
 const SNAPSHOT_MAGIC: [u8; 6] = *b"RFXNES";
 const SNAPSHOT_VERSION: u16 = 1;
 const SNAPSHOT_MODE_NTSC: u8 = 1;
+const SNAPSHOT_MODE_NTSC_BANDLIMITED: u8 = 2;
 const SNAPSHOT_HEADER: usize = 17;
 
 /// FNV-1a over the ROM images and the header facts that shape the machine, so
@@ -129,8 +130,6 @@ pub struct Machine {
     oam_dma: Option<u8>,
     apu_dma: u32,
     frame_done: bool,
-    /// Samples from the most recent frame.
-    pub samples: Vec<StereoSample>,
 }
 
 snapshot_record!(Machine {
@@ -147,7 +146,7 @@ snapshot_record!(Machine {
     oam_dma,
     apu_dma,
     frame_done,
-} skip { identity, samples });
+} skip { identity });
 
 impl Machine {
     /// Build a machine from a parsed ROM.
@@ -170,7 +169,6 @@ impl Machine {
             oam_dma: None,
             apu_dma: 0,
             frame_done: false,
-            samples: Vec::new(),
         })
     }
 
@@ -189,6 +187,18 @@ impl Machine {
         self.cart.save_ram_mut()
     }
 
+    pub(crate) fn enable_bandlimited(&mut self) {
+        self.apu.bandlimited = true;
+    }
+
+    fn snapshot_mode(&self) -> u8 {
+        if self.apu.bandlimited {
+            SNAPSHOT_MODE_NTSC_BANDLIMITED
+        } else {
+            SNAPSHOT_MODE_NTSC
+        }
+    }
+
     pub fn snapshot_size(&self) -> usize {
         SNAPSHOT_HEADER + self.size() + self.cart.snapshot_padding()
     }
@@ -197,7 +207,7 @@ impl Machine {
         let mut w = Writer::new(bytes);
         w.bytes(&SNAPSHOT_MAGIC)?;
         w.version(SNAPSHOT_VERSION)?;
-        w.write(&SNAPSHOT_MODE_NTSC)?;
+        w.write(&self.snapshot_mode())?;
         w.write(&self.identity)?;
         self.put(&mut w)?;
         // Keep the v1 field order and SDK size even when MMC5 unmaps RAM.
@@ -234,7 +244,7 @@ impl Machine {
                 .try_into()
                 .map_err(|_| SnapshotError::Format)?,
         );
-        if header[8] != SNAPSHOT_MODE_NTSC || identity != self.identity {
+        if header[8] != self.snapshot_mode() || identity != self.identity {
             return Err(SnapshotError::Content);
         }
         // Decode into a copy so that a record failing late leaves this machine untouched.
@@ -306,6 +316,11 @@ impl Machine {
         &self.ppu.frame
     }
 
+    /// Samples from the most recent frame, borrowed until the next step.
+    pub fn samples(&self) -> &[StereoSample] {
+        &self.apu.samples
+    }
+
     #[cfg(test)]
     /// Dots the CPU has covered within the current frame at timestamp `ts`.
     fn dots(&self, ts: u64) -> u32 {
@@ -361,7 +376,6 @@ impl Machine {
         #[cfg(feature = "profile")]
         add(Counter::CpuCycles, self.cpu.ts - self.frame_end_ts);
         self.frame_end_ts = self.cpu.ts;
-        self.samples = std::mem::take(&mut self.apu.samples);
         self.total_dots += frame_dots + u64::from(dma) * 3;
     }
 
@@ -1205,7 +1219,10 @@ mod tests {
                     image.mapper
                 );
                 assert_eq!(fast.ppu_frame(), slow.ppu_frame());
-                assert_eq!(format!("{:?}", fast.samples), format!("{:?}", slow.samples));
+                assert_eq!(
+                    StereoSample::as_pairs(fast.samples()),
+                    StereoSample::as_pairs(slow.samples())
+                );
                 if frame == 4 {
                     // Keep the scalar run continuous while discarding all
                     // derived pages and raster caches on the fast side.
@@ -1492,7 +1509,7 @@ mod tests {
             let mut original = m.clone();
             original.ppu.frame = fresh.ppu.frame.clone();
             original.ppu.invalidate_caches();
-            original.samples = fresh.samples.clone();
+            original.apu.samples = fresh.apu.samples.clone();
             assert_eq!(
                 format!("{original:?}"),
                 format!("{fresh:?}"),
@@ -1506,8 +1523,8 @@ mod tests {
                 }
                 assert_eq!(original.ppu_frame(), fresh.ppu_frame());
                 assert_eq!(
-                    format!("{:?}", original.samples),
-                    format!("{:?}", fresh.samples)
+                    StereoSample::as_pairs(original.samples()),
+                    StereoSample::as_pairs(fresh.samples())
                 );
                 assert_eq!(original.system_ram(), fresh.system_ram());
             }

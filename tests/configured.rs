@@ -28,6 +28,7 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
         ("retroflux_nes_aspect", "square"),
         ("retroflux_nes_sprite_limit", "unlimited"),
         ("retroflux_nes_opposing_directions", "neutral"),
+        ("retroflux_nes_audio", "reference"),
     ];
     let mut p = Parity::start(&choices);
     assert_eq!(p.session.options().len(), choices.len());

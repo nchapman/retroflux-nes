@@ -18,7 +18,7 @@ AV settings and termination at every step.
   output on the pinned core before implementing them. Compare observations
   from small test cartridges; don't translate reference code. Prioritize the
   first observable difference, not internal resemblance to the reference.
-- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/5f0edbb64e400f819bf04ff0456f3364cce81fd8/docs/authoring-patterns.md)
+- Use the [Retroflux SDK building blocks](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/authoring-patterns.md)
   for inspection, state codecs and conformance. Keep NES timing, mixing and
   mapping local. Introduce optional helpers only when their behavior fits.
 

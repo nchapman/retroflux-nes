@@ -14,20 +14,22 @@ use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
 use retroflux_trace::registers::{merge, report as rows_json};
 use serde_json::{Value, json};
 
+mod compat;
 mod diagnostics;
 use diagnostics::{LIMITS, PLANS, PROJECT};
 
 const RANGES: [[u32; 2]; 2] = [[0x2000, 0x2007], [0x4000, 0x4017]];
 
 fn workload(input: impl Read) -> Result<Vec<Route>, CoreError> {
-    let routes = workload::read(input, PROJECT, LIMITS)?;
+    let routes = compat::read(input, LIMITS)?;
     workload::require_complete(&routes, "acceptance", PLANS, LIMITS.max_frames)?;
     Ok(routes)
 }
 
 fn replay(row: &Route) -> Result<Rows, CoreError> {
     let (rom, mut movie) = row.open(|path| retroflux_libretro::read_zip_member(path, &[]))?;
-    let mut session = NativeSession::<Core>::load(Content::Bytes(&rom))?;
+    let mut session =
+        NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
     let mut video = VideoCount::default();
     let mut audio = AudioCount::default();
     let mut av = LatestAv::default();

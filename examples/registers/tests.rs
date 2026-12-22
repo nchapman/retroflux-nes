@@ -6,11 +6,15 @@ use std::fs;
 #[test]
 fn final_input_reaches_each_machine_and_combined_totals_omit_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let input = fixture(dir.path()).to_string();
+    let mut data = fixture(dir.path());
+    // Mix legacy and current exports to check the effective options in the report.
+    data["cases"][0]["candidate_options"] = json!(["retroflux_nes_audio=reference"]);
+    let input = data.to_string();
     let report = report(input.as_bytes()).unwrap();
     assert!(!report.to_string().contains("fixture."));
     let routes = report["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 57);
+    assert_eq!(report["defaults"]["retroflux_nes_audio"], "bandlimited");
     let reads = |entry: &Value| {
         entry["registers"]
             .as_array()
@@ -22,6 +26,10 @@ fn final_input_reaches_each_machine_and_combined_totals_omit_paths() {
     };
     let mut sum = 0;
     for route in routes {
+        assert_eq!(
+            route["candidate_options"],
+            json!(["retroflux_nes_audio=reference"])
+        );
         let r = reads(route);
         for mask in ["seen_zero", "seen_one"] {
             assert_eq!(r[mask].as_u64().unwrap() & 1, 1);
@@ -72,6 +80,14 @@ fn rejects_partial_duplicate_and_unsupported_workloads() {
         ("frames", json!(0)),
         ("frames", json!(500_000)),
         ("candidate_options", json!(["other=1"])),
+        (
+            "candidate_options",
+            json!(["retroflux_nes_audio=bandlimited"]),
+        ),
+        (
+            "candidate_options",
+            json!(["retroflux_nes_audio=reference", "other=1"]),
+        ),
     ] {
         let mut bad = data.clone();
         bad["cases"][0][key] = value;

@@ -73,7 +73,7 @@ impl Core {
             self.display.height() as u32,
             WIDTH,
         )?;
-        frame.write_audio(&self.machine.samples)?;
+        frame.write_audio(self.machine.samples())?;
         Ok(Step::Continue)
     }
 

@@ -9,6 +9,7 @@
 use crate::profile::{Counter, add};
 use crate::snapshot::snapshot_record;
 use crate::tables::{DMC_TABLE, LENGTH_TABLE, NOISE_TABLE, RECT_DUTIES, WL1_BASE, WL2_BASE};
+use retroflux_dsp::round_shift;
 use retroflux_sdk::StereoSample;
 
 const SOUNDTSINC: u64 = 152_727;
@@ -464,20 +465,23 @@ impl Apu {
         }
     }
 
-    fn emit(&mut self, nslots: usize) -> Vec<StereoSample> {
+    fn emit(&mut self, nslots: usize) {
         #[cfg(feature = "profile")]
         add(Counter::AudioSamples, nslots as u64);
-        let mut out = Vec::with_capacity(nslots);
+        // Keep the vector local in the feedback loop, retaining its storage across frames.
+        let mut samples = std::mem::take(&mut self.samples);
+        samples.clear();
+        samples.reserve(nslots);
         for i in 0..nslots {
             let ino = self.wave[i] * VMUL;
-            self.acc1 += ((ino - self.acc1) * MUL1 + 32768) >> 16;
-            self.acc2 += ((ino - self.acc1 - self.acc2) * MUL2 + 32768) >> 16;
+            self.acc1 += round_shift::<16>((ino - self.acc1) * MUL1);
+            self.acc2 += round_shift::<16>((ino - self.acc1 - self.acc2) * MUL2);
             self.wave[i] = 0;
-            let t = (self.acc1 - ino + self.acc2 + 32768) >> 16;
+            let t = round_shift::<16>(self.acc1 - ino + self.acc2);
             let s = t.clamp(-32768, 32767) as i16;
-            out.push(StereoSample { left: s, right: s });
+            samples.push(StereoSample { left: s, right: s });
         }
-        out
+        self.samples = samples;
     }
 }
 
@@ -1054,7 +1058,7 @@ impl Apu {
         self.flush_pcm(ts);
         let end = ((ts as u64) << 16) / SOUNDTSINC;
         let nslots = (end >> 4) as usize;
-        self.samples = self.emit(nslots);
+        self.emit(nslots);
         let rem = (end & 15) as u32;
         if rem != 0 {
             self.wave[0] = self.wave[nslots];
@@ -1090,6 +1094,42 @@ mod tests {
         }
         apu.frame_end(fc, &mut no_prg);
         apu.samples.iter().map(|s| s.left).collect()
+    }
+
+    #[test]
+    fn filter_rounds_each_stage_and_clips_only_the_output() {
+        // Signed half steps in both recursive updates, then in the PCM
+        // conversion. Large excursions must leave the feedback wide.
+        for (a, b, slot, next_a, next_b, pcm) in [
+            (256, 768, 0, 256, 768, 0),
+            (-256, -769, 0, -255, -768, 0),
+            (0, 32784, 0, 0, 32768, 1),
+            (0, -32784, 0, 0, -32768, 0),
+            (0, 0, 65535, 22_523_048, 5_619_764, i16::MIN),
+            (65536 * VMUL, 0, 0, 11_509_453_312, -5_619_850, i16::MAX),
+        ] {
+            let mut apu = Apu::power();
+            apu.acc1 = a;
+            apu.acc2 = b;
+            apu.wave[0] = slot;
+            apu.emit(1);
+            assert_eq!((apu.acc1, apu.acc2), (next_a, next_b));
+            assert_eq!(apu.wave[0], 0);
+            let sample = &apu.samples[0];
+            assert_eq!((sample.left, sample.right), (pcm, pcm));
+        }
+    }
+
+    #[test]
+    fn shorter_and_empty_frames_reuse_output_without_stale_samples() {
+        let mut apu = Apu::power();
+        apu.emit(800);
+        let buffer = apu.samples.as_ptr();
+        for count in [799, 0, 800] {
+            apu.emit(count);
+            assert_eq!(apu.samples.len(), count);
+            assert_eq!(apu.samples.as_ptr(), buffer);
+        }
     }
 
     fn first_sound(samples: &[i16]) -> Option<usize> {

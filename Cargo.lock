@@ -894,6 +894,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "retroflux-dsp"
+version = "0.2.0"
+source = "git+https://github.com/nchapman/retroflux.git?rev=5f9709a5c42fd46c57b67782867b6c9a080a287b#5f9709a5c42fd46c57b67782867b6c9a080a287b"
+
+[[package]]
 name = "retroflux-input"
 version = "0.1.0"
 source = "git+https://github.com/nchapman/retroflux.git?rev=5f0edbb64e400f819bf04ff0456f3364cce81fd8#5f0edbb64e400f819bf04ff0456f3364cce81fd8"
@@ -942,6 +947,7 @@ dependencies = [
  "retroflux-compare",
  "retroflux-core",
  "retroflux-cpu",
+ "retroflux-dsp",
  "retroflux-input",
  "retroflux-libretro",
  "retroflux-nes-export-host",

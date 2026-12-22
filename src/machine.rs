@@ -129,8 +129,6 @@ pub struct Machine {
     oam_dma: Option<u8>,
     apu_dma: u32,
     frame_done: bool,
-    /// Samples from the most recent frame.
-    pub samples: Vec<StereoSample>,
 }
 
 snapshot_record!(Machine {
@@ -147,7 +145,7 @@ snapshot_record!(Machine {
     oam_dma,
     apu_dma,
     frame_done,
-} skip { identity, samples });
+} skip { identity });
 
 impl Machine {
     /// Build a machine from a parsed ROM.
@@ -170,7 +168,6 @@ impl Machine {
             oam_dma: None,
             apu_dma: 0,
             frame_done: false,
-            samples: Vec::new(),
         })
     }
 
@@ -306,6 +303,11 @@ impl Machine {
         &self.ppu.frame
     }
 
+    /// Samples from the most recent frame, borrowed until the next step.
+    pub fn samples(&self) -> &[StereoSample] {
+        &self.apu.samples
+    }
+
     #[cfg(test)]
     /// Dots the CPU has covered within the current frame at timestamp `ts`.
     fn dots(&self, ts: u64) -> u32 {
@@ -361,7 +363,6 @@ impl Machine {
         #[cfg(feature = "profile")]
         add(Counter::CpuCycles, self.cpu.ts - self.frame_end_ts);
         self.frame_end_ts = self.cpu.ts;
-        self.samples = std::mem::take(&mut self.apu.samples);
         self.total_dots += frame_dots + u64::from(dma) * 3;
     }
 
@@ -1205,7 +1206,10 @@ mod tests {
                     image.mapper
                 );
                 assert_eq!(fast.ppu_frame(), slow.ppu_frame());
-                assert_eq!(format!("{:?}", fast.samples), format!("{:?}", slow.samples));
+                assert_eq!(
+                    StereoSample::as_pairs(fast.samples()),
+                    StereoSample::as_pairs(slow.samples())
+                );
                 if frame == 4 {
                     // Keep the scalar run continuous while discarding all
                     // derived pages and raster caches on the fast side.
@@ -1492,7 +1496,7 @@ mod tests {
             let mut original = m.clone();
             original.ppu.frame = fresh.ppu.frame.clone();
             original.ppu.invalidate_caches();
-            original.samples = fresh.samples.clone();
+            original.apu.samples = fresh.apu.samples.clone();
             assert_eq!(
                 format!("{original:?}"),
                 format!("{fresh:?}"),
@@ -1506,8 +1510,8 @@ mod tests {
                 }
                 assert_eq!(original.ppu_frame(), fresh.ppu_frame());
                 assert_eq!(
-                    format!("{:?}", original.samples),
-                    format!("{:?}", fresh.samples)
+                    StereoSample::as_pairs(original.samples()),
+                    StereoSample::as_pairs(fresh.samples())
                 );
                 assert_eq!(original.system_ram(), fresh.system_ram());
             }

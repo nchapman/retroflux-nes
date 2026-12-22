@@ -56,9 +56,9 @@ be rejected; keep battery saves separately.
    level-sensitive APU and mapper IRQs. Preserve phase across host calls.
 2. **Two buses, one cartridge.** Decode CPU RAM mirrors, registers, controller
    strobes, open bus and PRG accesses on the CPU side. Route PPU pattern
-   fetches and nametable mapping through the same cartridge. Expose timed PPU
-   address activity to mappers, including dummy fetches, so MMC3 can qualify
-   A12 transitions. Never implement mapper IRQs as a generic end-of-line hook.
+   fetches and nametable mapping through the same cartridge. MMC3 follows
+   the pinned reference's rendering-dependent scanline hooks, not individual
+   A12 transitions. MMC5 uses a separate start-of-line hook.
    Debug peeks must not clock a mapper, clear a flag or shift a controller.
 3. **Presentation is not timing.** Run the full raster including blanking,
    odd-frame timing, sprite evaluation and status races. Produce color indices
@@ -92,7 +92,7 @@ until the last stage. Check the effective configuration in each lock.
 | 1. NROM (0) | Validate iNES/NES 2.0 lengths, trainer, mirroring, PRG/CHR and RAM. Reject unsupported boards explicitly. Use tiny generated cartridges for reset-vector reads, bus timing, interrupts, controller shifts and DMA. Bring up background, sprites and sound together through the Mario pilot, then the other NROM routes. | 16 |
 | 2. Simple banks | UxROM (2, 10), CNROM (3, 4), AxROM (7, 1). Test PRG/CHR switching, board-specific conflicts and single-screen mirroring. | 31 |
 | 3. MMC1 (1) | Serial writes, adjacent-cycle behavior, bank modes and RAM gating. | 41 |
-| 4. MMC3 (4) | Bank layout, qualified PPU edges and IRQ timing. Test scanline splits against actual fetches. | 49 |
+| 4. MMC3 (4) | Bank layout, rendering conditions and IRQ timing. Test scanline splits against actual fetches. | 49 |
 | 5. MMC5 (5) | Isolate extended mapping, fetch-dependent graphics, IRQ and expansion audio work. Validate Castlevania III. | 50 |
 
 No frozen header advertises battery storage. Test persistence separately with
@@ -101,7 +101,7 @@ boards are outside this milestone. No game-specific execution shortcuts.
 
 ## Verification loop
 
-Point the local candidate path at the [release export](README.md#release-preflight).
+Point the local candidate path at the [release export](RELEASE.md#private-verification).
 From the project root:
 
 ```sh

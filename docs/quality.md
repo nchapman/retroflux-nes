@@ -16,6 +16,11 @@ encoder. `tests/persistence.rs` checks native/export checkpoint bytes and
 live host saves independently, alongside the configured and default probes.
 `mise run check` also runs the diagnostic and benchmark example tests.
 
+A rejected snapshot leaves the native session and libretro export playable
+with live battery data intact. The generic `LibretroSession` loader still
+stops on rejection, so [the restore probe](../tools/export-host/tests/restore.rs)
+checks recovery directly through the built library's C entry points.
+
 ## Public checks
 
 Start with `mise run check`. The two lint reviews, `mise run lint:strict`

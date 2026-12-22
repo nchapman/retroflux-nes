@@ -115,6 +115,7 @@ impl Emulator for Core {
     const ATOMIC_RESTORE: bool = true;
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = options::INPUTS;
     const OPTIONS: &'static [CoreOption] = options::OPTIONS;
+    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[options::AUDIO];
     const OPTION_METADATA: &'static [OptionMetadata] = options::METADATA;
 
     fn load(content: Content<'_>) -> Result<Self, CoreError> {
@@ -127,7 +128,7 @@ impl Emulator for Core {
             Content::None => return Err("the NES core requires a cartridge".into()),
         };
         let rom = rom::parse(bytes)?;
-        let machine = Machine::new(&rom).map_err(|error| -> CoreError {
+        let mut machine = Machine::new(&rom).map_err(|error| -> CoreError {
             if rom.nes2 && matches!(error, rom::RomError::UnsupportedMapper(_)) {
                 format!("NES 2.0 submapper {}: {error}", rom.submapper).into()
             } else {
@@ -137,6 +138,9 @@ impl Emulator for Core {
         let mut settings = Settings::default();
         for &(key, value) in options {
             settings.set(key, value)?;
+        }
+        if settings.bandlimited {
+            machine.enable_bandlimited();
         }
         let state_bytes = machine.snapshot_size();
         Ok(Self {
@@ -153,6 +157,9 @@ impl Emulator for Core {
     }
 
     fn set_option(&mut self, key: &str, value: &str) -> Result<(), CoreError> {
+        if key == options::AUDIO {
+            return Err("audio mixer changes require a reload".into());
+        }
         self.settings.set(key, value)?;
         self.options_pending = true;
         Ok(())

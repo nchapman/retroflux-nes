@@ -1,4 +1,4 @@
-//! APU low-quality mixer, frame counter and DMC, ported from the model
+//! APU reference mixer, frame counter and DMC, ported from the model
 //! verified sample-exact against the pinned core.
 //!
 //! The pipeline accumulates per-channel amplitude into 16-step slots, applies
@@ -19,6 +19,25 @@ const MUL1: i64 = 128;
 const MUL2: i64 = 32;
 const FHINC: i64 = 357_960;
 const WAVE_SLOTS: usize = 4096;
+
+// Optional 4x mixer: four ticks per bin, then decimate 192 -> 48 kHz.
+// First half of a symmetric, unity-gain Q17 Blackman-windowed sinc:
+// 64 taps, 21 kHz cutoff. Normalize each half to 65536, round to nearest,
+// and correct the center pair for exact DC gain. Multiply by four on
+// output to match the reference mixer's 16-tick sum.
+const FIR: [i64; 32] = [
+    0, 1, 5, 8, 1, -23, -57, -78, -52, 41, 181, 295, 283, 72, -316, -723, -894, -599, 208, 1275,
+    2075, 2011, 733, -1555, -3986, -5232, -3991, 419, 7615, 16093, 23641, 28085,
+];
+const HISTORY: usize = 2 * FIR.len() - 4;
+
+fn decimate(window: &[i64]) -> i64 {
+    let mut sum = 0;
+    for (i, coefficient) in FIR.iter().enumerate() {
+        sum += coefficient * (window[i] + window[63 - i]);
+    }
+    round_shift::<15>(sum)
+}
 
 fn wl1(index: usize) -> i64 {
     (WL1_BASE[index & 31] >> 4) as i64
@@ -41,6 +60,9 @@ fn check_freq(cf: u16, sr: u8) -> bool {
 /// The APU: pulse / triangle / noise / DMC channels, frame counter and mixer.
 #[derive(Clone, Debug)]
 pub struct Apu {
+    // Startup mode is checked in the machine header. The same 4096 slots
+    // fit 60 history bins plus over 1000 outputs (NTSC uses about 799).
+    pub(crate) bandlimited: bool,
     wave: Vec<i64>,
     // Pulse channels.
     sq_chbc: u32,
@@ -159,7 +181,7 @@ snapshot_record!(Apu {
     frame_irq,
     dmc_irq,
     mmc5,
-} skip { samples });
+} skip { samples, bandlimited });
 
 /// MMC5 expansion sound: two pulse channels without sweep, envelope decay or
 /// length counter, and a PCM DAC. Each channel is flushed to the output up to
@@ -203,6 +225,7 @@ impl Apu {
     pub fn power() -> Self {
         let sqacc = (2048i64 << 17) / NESINCSIZE;
         let mut apu = Self {
+            bandlimited: false,
             wave: vec![0; WAVE_SLOTS],
             sq_chbc: 0,
             sqacc: [sqacc, sqacc],
@@ -302,13 +325,22 @@ impl Apu {
     }
 
     fn add_run(&mut self, start: u32, n: u32, value: i64) {
+        if self.bandlimited {
+            self.mix_run::<2, HISTORY>(start, n, value);
+        } else {
+            self.mix_run::<4, 0>(start, n, value);
+        }
+    }
+
+    fn mix_run<const SHIFT: u32, const OFFSET: usize>(&mut self, start: u32, n: u32, value: i64) {
         #[cfg(feature = "profile")]
         add(Counter::MixRuns, 1);
         let mut v = start;
         let mut cnt = n;
         while cnt > 0 {
-            let c = (16 - (v & 15)).min(cnt);
-            let slot = (v >> 4) as usize;
+            let width = 1 << SHIFT;
+            let c = (width - (v & (width - 1))).min(cnt);
+            let slot = OFFSET + (v >> SHIFT) as usize;
             if let Some(w) = self.wave.get_mut(slot) {
                 *w += value * c as i64;
             }
@@ -402,9 +434,14 @@ impl Apu {
         let period = period << 18;
         let mut dc = m.dcount[p];
         let mut vc = m.vcount[p];
+        let (shift, offset) = if self.bandlimited {
+            (2, HISTORY)
+        } else {
+            (4, 0)
+        };
         for v in start..end {
             if dc < rthresh
-                && let Some(w) = self.wave.get_mut((v >> 4) as usize)
+                && let Some(w) = self.wave.get_mut(offset + (v >> shift) as usize)
             {
                 *w += amp;
             }
@@ -473,10 +510,14 @@ impl Apu {
         samples.clear();
         samples.reserve(nslots);
         for i in 0..nslots {
-            let ino = self.wave[i] * VMUL;
+            let level = if self.bandlimited {
+                decimate(&self.wave[4 * i..4 * i + 64])
+            } else {
+                std::mem::take(&mut self.wave[i])
+            };
+            let ino = level * VMUL;
             self.acc1 += round_shift::<16>((ino - self.acc1) * MUL1);
             self.acc2 += round_shift::<16>((ino - self.acc1 - self.acc2) * MUL2);
-            self.wave[i] = 0;
             let t = round_shift::<16>(self.acc1 - ino + self.acc2);
             let s = t.clamp(-32768, 32767) as i16;
             samples.push(StereoSample { left: s, right: s });
@@ -984,11 +1025,16 @@ impl Apu {
         const MAX_SLOT: i64 = 4096 * 16;
         const MAX_FILTER: u64 = (MAX_SLOT * VMUL) as u64;
         let rem = self.sq_chbc;
+        let limit = if self.bandlimited {
+            MAX_SLOT / 4
+        } else {
+            MAX_SLOT
+        };
         if rem >= 16
             || self.tnd_chbc != rem
             || self.mmc5.bc != [rem; 3]
             || self.offs != ((SOUNDTSINC * u64::from(rem)) >> 16) as u32
-            || self.wave.iter().any(|&w| !(0..MAX_SLOT).contains(&w))
+            || self.wave.iter().any(|&w| !(0..limit).contains(&w))
             || self.acc1.unsigned_abs() > MAX_FILTER
             || self.acc2.unsigned_abs() > MAX_FILTER
         {
@@ -1060,10 +1106,18 @@ impl Apu {
         let nslots = (end >> 4) as usize;
         self.emit(nslots);
         let rem = (end & 15) as u32;
-        if rem != 0 {
-            self.wave[0] = self.wave[nslots];
+        if self.bandlimited {
+            // Carry the FIR window and up to four bins of a partial output.
+            let used = 4 * nslots;
+            let keep = HISTORY + rem.div_ceil(4) as usize;
+            self.wave.copy_within(used..used + keep, 0);
+            self.wave[keep..used + keep].fill(0);
+        } else {
+            if rem != 0 {
+                self.wave[0] = self.wave[nslots];
+            }
+            self.wave[nslots] = 0;
         }
-        self.wave[nslots] = 0;
         self.sq_chbc = rem;
         self.tnd_chbc = rem;
         self.mmc5.bc = [rem; 3];
@@ -1094,6 +1148,42 @@ mod tests {
         }
         apu.frame_end(fc, &mut no_prg);
         apu.samples.iter().map(|s| s.left).collect()
+    }
+
+    #[test]
+    fn bandlimited_mixer_rejects_foldback_without_muting_treble() {
+        use std::f64::consts::TAU;
+        // Drive the same 16 ticks/output as the pulse and TND paths. At 48 kHz
+        // both 12 kHz and the reflected 36 kHz land in the same bin.
+        let amplitude = |hz: f64, filtered: bool| {
+            let mut apu = Apu::power();
+            apu.bandlimited = filtered;
+            for tick in 0..800 * 16 {
+                let phase = TAU * hz * f64::from(tick) / 768_000.0;
+                apu.add_run(tick, 1, (240.0 + 200.0 * phase.sin()).round() as i64);
+            }
+            apu.emit(800);
+            let mut bin = [0.0; 2];
+            for (i, s) in apu.samples[320..].iter().enumerate() {
+                let (sin, cos) = (TAU * hz * i as f64 / 48_000.0).sin_cos();
+                bin[0] += f64::from(s.left) * sin;
+                bin[1] += f64::from(s.left) * cos;
+            }
+            bin[0].hypot(bin[1]) / 240.0
+        };
+        for hz in [1000., 12000., 16000., 28000., 32000., 36000., 40000.] {
+            let old = amplitude(hz, false);
+            let new = amplitude(hz, true);
+            eprintln!("{hz} Hz peak: {old:.2} -> {new:.2}");
+            assert!(old > 1000.);
+            if hz <= 16000. {
+                assert!((8000.0..8800.0).contains(&new));
+            } else {
+                // Require at least 36 dB rejection including integer input
+                // quantization and leakage from the DC settling transient.
+                assert!(new * 64.0 < old);
+            }
+        }
     }
 
     #[test]

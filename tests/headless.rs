@@ -93,6 +93,40 @@ fn first_reset_reads_use_live_battery_and_new_input_on_both_ports() {
 }
 
 #[test]
+fn bandlimited_audio_resumes_the_same_pulse_and_rejects_cross_mode_states() {
+    let mut rom = tiny_rom();
+    // Enable pulse 1, continuous constant volume, start the timer and loop.
+    rom[16..39].copy_from_slice(&[
+        0xa9, 1, 0x8d, 0x15, 0x40, 0xa9, 0xbf, 0x8d, 0x00, 0x40, 0xa9, 0x37, 0x8d, 0x02, 0x40,
+        0xa9, 0x08, 0x8d, 0x03, 0x40, 0x4c, 0x14, 0x80,
+    ]);
+    let key = "retroflux_nes_audio";
+    let mut reference = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let filtered = || {
+        TestHost::<Core>::load_with_options(Content::Bytes(&rom), &[(key, "bandlimited")]).unwrap()
+    };
+    let mut host = filtered();
+    assert!(host.session().set_option(key, "reference").is_err());
+    host.run_frames(3).unwrap();
+    let state = host.capture_state().unwrap();
+    let start = host.audio.samples().len();
+    host.run_frames(5).unwrap();
+    reference.run_frames(8).unwrap();
+    let pcm = |h: &TestHost<Core>| h.audio.samples().iter().map(|s| s.left).collect::<Vec<_>>();
+    let expected = pcm(&host);
+    assert_eq!(expected.len(), reference.audio.samples().len());
+    assert_ne!(expected, pcm(&reference));
+    let mut fresh = filtered();
+    fresh.restore_state(&state).unwrap();
+    fresh.run_frames(5).unwrap();
+    assert_eq!(pcm(&fresh), &expected[start..]);
+    let other = reference.capture_state().unwrap();
+    assert_eq!(other.len(), state.len());
+    assert!(reference.restore_state(&state).is_err());
+    assert!(host.restore_state(&other).is_err());
+}
+
+#[test]
 fn runs_frames_with_ntsc_geometry_and_audio() {
     let rom = tiny_rom();
     let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();

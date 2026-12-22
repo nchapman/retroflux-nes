@@ -90,7 +90,13 @@ restore don't change them.
 | `retroflux_nes_sprite_limit` | `hardware` (8 per line) | `unlimited` (up to 64) |
 | `retroflux_nes_opposing_directions` | `allowed` | `neutral` |
 
-Changes apply on the next frame. If the frontend rejects a live video mode
+The startup-only `retroflux_nes_audio` option defaults to `reference`.
+Choose `bandlimited` to reduce high-frequency foldback from pulse and noise.
+This is an original 192 kHz intermediate mix with a 64-tap low-pass before
+48 kHz output, not FCEUmm High or Very High. It adds about 0.16 ms of delay.
+Restore states with the same mixer; existing states use `reference`.
+
+Other changes apply on the next frame. If the frontend rejects a live video mode
 change, reload the cartridge with the new settings. Cropping hides eight
 lines each at the top and bottom. Unlimited sprites can reduce flicker but
 may expose graphics a game intended to hide; the hardware overflow flag

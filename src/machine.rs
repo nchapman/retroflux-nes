@@ -31,6 +31,7 @@ const FRAME_DOTS: u64 = 89_342;
 const SNAPSHOT_MAGIC: [u8; 6] = *b"RFXNES";
 const SNAPSHOT_VERSION: u16 = 1;
 const SNAPSHOT_MODE_NTSC: u8 = 1;
+const SNAPSHOT_MODE_NTSC_BANDLIMITED: u8 = 2;
 const SNAPSHOT_HEADER: usize = 17;
 
 /// FNV-1a over the ROM images and the header facts that shape the machine, so
@@ -186,6 +187,18 @@ impl Machine {
         self.cart.save_ram_mut()
     }
 
+    pub(crate) fn enable_bandlimited(&mut self) {
+        self.apu.bandlimited = true;
+    }
+
+    fn snapshot_mode(&self) -> u8 {
+        if self.apu.bandlimited {
+            SNAPSHOT_MODE_NTSC_BANDLIMITED
+        } else {
+            SNAPSHOT_MODE_NTSC
+        }
+    }
+
     pub fn snapshot_size(&self) -> usize {
         SNAPSHOT_HEADER + self.size() + self.cart.snapshot_padding()
     }
@@ -194,7 +207,7 @@ impl Machine {
         let mut w = Writer::new(bytes);
         w.bytes(&SNAPSHOT_MAGIC)?;
         w.version(SNAPSHOT_VERSION)?;
-        w.write(&SNAPSHOT_MODE_NTSC)?;
+        w.write(&self.snapshot_mode())?;
         w.write(&self.identity)?;
         self.put(&mut w)?;
         // Keep the v1 field order and SDK size even when MMC5 unmaps RAM.
@@ -231,7 +244,7 @@ impl Machine {
                 .try_into()
                 .map_err(|_| SnapshotError::Format)?,
         );
-        if header[8] != SNAPSHOT_MODE_NTSC || identity != self.identity {
+        if header[8] != self.snapshot_mode() || identity != self.identity {
             return Err(SnapshotError::Content);
         }
         // Decode into a copy so that a record failing late leaves this machine untouched.

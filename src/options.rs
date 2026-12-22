@@ -7,6 +7,7 @@ use retroflux_sdk::{
 };
 use std::io::Read;
 
+pub(crate) const AUDIO: &str = "retroflux_nes_audio";
 const PALETTE: &str = "retroflux_nes_palette";
 const OVERSCAN: &str = "retroflux_nes_overscan";
 const ASPECT: &str = "retroflux_nes_aspect";
@@ -44,6 +45,12 @@ pub(crate) const OPTIONS: &[CoreOption] = &[
         default: "allowed",
         values: &["allowed", "neutral"],
     },
+    CoreOption {
+        key: AUDIO,
+        description: "Audio mixer (restart)",
+        default: "reference",
+        values: &["reference", "bandlimited"],
+    },
 ];
 
 pub(crate) const METADATA: &[OptionMetadata] = &[
@@ -76,6 +83,12 @@ pub(crate) const METADATA: &[OptionMetadata] = &[
         category: "",
         info: "Neutral cancels Up + Down and Left + Right independently on both controllers.",
         labels: &["Allowed", "Neutral"],
+    },
+    OptionMetadata {
+        key: AUDIO,
+        category: "",
+        info: "Band-limited reduces aliasing before 48 kHz output. Load states in the same mixer mode.",
+        labels: &["Reference", "Band-limited (4×)"],
     },
 ];
 
@@ -181,12 +194,14 @@ pub(crate) struct Settings {
     pub palette: Palette,
     pub palette_warning: bool,
     pub unlimited: bool,
+    pub bandlimited: bool,
     neutral: bool,
 }
 
 impl Settings {
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), CoreError> {
         match (key, value) {
+            (AUDIO, "reference" | "bandlimited") => self.bandlimited = value == "bandlimited",
             (OVERSCAN, "cropped" | "full") => self.display.full = value == "full",
             (ASPECT, "reference") => self.display.aspect = Aspect::Reference,
             (ASPECT, "4:3") => self.display.aspect = Aspect::FourThree,

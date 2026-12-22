@@ -1,21 +1,16 @@
-# Retroflux NES v0.1 release preparation
+# Retroflux NES releases
 
-[Source v0.2.0](https://github.com/nchapman/retroflux-nes/tree/v0.2.0) is a source tag. See the [README](README.md) for build instructions.
-The downloads below are for **[v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0)**.
-Choose the ZIP for your operating system and CPU. Verify its SHA-256 using
-`SHA256SUMS-linux` for Linux or `SHA256SUMS-binaries` for macOS and Windows.
-Extract it into a new folder.
-Keep the license and notices with the library. In RetroArch, put the library
+[Download v0.2.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.2.0).
+Choose the ZIP for Windows x86-64, Linux x86-64, macOS ARM64 or Android
+ARM64. Verify its SHA-256 against `SHA256SUMS` before extracting. Keep
+the license and notices with the library. In RetroArch, put the library
 in the cores directory and the `.info` file in the core info directory.
-The `-source-vendored.tar.gz` asset includes the locked dependencies and
-offline build instructions.
+Android packages are libraries, not APKs.
 
-To build from the original source, download
-`retroflux-nes-0.1.0-source.tar.gz` and `SHA256SUMS` into the same
-directory. Verify the archive with `shasum -a 256 -c SHA256SUMS` or
-`sha256sum -c SHA256SUMS` before extracting it. Follow the
-[build instructions](README.md) from the extracted directory. Cargo fetches
-the locked dependencies on the first build.
+For complete corresponding source including locked dependencies, download
+`retroflux-nes-0.2.0-source-vendored.tar.gz` and follow `REBUILD.txt`.
+The [release workflow](.github/workflows/release.yml) builds from that archive.
+GitHub's automatic source links don't include dependencies.
 
 This product versions independently of Retroflux and other
 cores. Keep the SDK and Lab at the same published Git commit; update all pin

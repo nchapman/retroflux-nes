@@ -1,6 +1,6 @@
 # retroflux-nes
 
-[Source v0.2.0](https://github.com/nchapman/retroflux-nes/tree/v0.2.0) · [Binaries v0.1.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.1.0) · [Core installation](RELEASE.md)
+[Download v0.2.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.2.0) · [Core installation](RELEASE.md)
 
 An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
 CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,

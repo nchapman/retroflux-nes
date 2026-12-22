@@ -1,17 +1,18 @@
 //! Replay one trusted Lab route through a one-based step, watching one RAM byte.
+mod compat;
 mod diagnostics;
 
 use native_retroflux_nes::Core;
 use retroflux_core::Host;
 use retroflux_recording::Frame;
 use retroflux_sdk::{Content, CoreError, InspectMemory, NativeSession, Step};
-use retroflux_test_host::{AudioCount, LatestAv, VideoCount, workload};
+use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
 use retroflux_trace::watch::Watch;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 
 fn report(input: impl Read, offset: u64, through: u64) -> Result<Value, CoreError> {
-    let routes = workload::read(input, diagnostics::PROJECT, diagnostics::LIMITS)?;
+    let routes = compat::read(input, diagnostics::LIMITS)?;
     let [route] = routes.as_slice() else {
         return Err("select exactly one route".into());
     };
@@ -32,7 +33,8 @@ fn report(input: impl Read, offset: u64, through: u64) -> Result<Value, CoreErro
         return Err("through frame outside recording".into());
     }
     let (rom, mut movie) = route.open(|path| retroflux_libretro::read_zip_member(path, &[]))?;
-    let mut session = NativeSession::<Core>::load(Content::Bytes(&rom))?;
+    let mut session =
+        NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
     let target = session
         .regions()
         .iter()
@@ -98,6 +100,10 @@ fn selects_one_route_checks_bounds_and_stops_at_requested_input() {
         assert_eq!(result["value"].as_u64().unwrap() & 1, frame - 1);
         assert!(!result.to_string().contains("fixture."));
     }
+    data["cases"][0]["candidate_options"] = json!(["other=1"]);
+    assert!(report(data.to_string().as_bytes(), 0x12, 1).is_err());
+    data["cases"][0]["candidate_options"] = json!(["retroflux_nes_audio=reference"]);
+    assert!(report(data.to_string().as_bytes(), 0x12, 1).is_ok());
     data["cases"][0]["recording_checksum"] = json!("0".repeat(64));
     assert!(report(data.to_string().as_bytes(), 0x12, 1).is_err());
 }

@@ -24,9 +24,9 @@ def build_base(commit, tmp):
     archive = tmp / 'base.tar'
     subprocess.run(['git', 'archive', '--format=tar', '--output', archive, commit], check=True)
     subprocess.run(['tar', '-xf', archive, '-C', base], check=True)
-    harness = Path('examples/bench.rs')
-    (base / harness).parent.mkdir(exist_ok=True)
-    (base / harness).write_bytes(harness.read_bytes())
+    for harness in map(Path, ('examples/bench.rs', 'examples/compat/mod.rs', 'examples/compat/bench.rs')):
+        (base / harness).parent.mkdir(parents=True, exist_ok=True)
+        (base / harness).write_bytes(harness.read_bytes())
     try:
         return build(base, tmp / 'a')
     except subprocess.CalledProcessError as error:

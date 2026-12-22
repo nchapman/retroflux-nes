@@ -5,7 +5,9 @@ from the [Libretro buildbot](https://buildbot.libretro.com/nightly/apple/osx/arm
 The nightly URL changes: check the actual binary SHA-256 in
 [`retroflux.toml`](../../retroflux.toml) before loading it. Both suites use
 `fceumm_up_down_allowed=enabled` with other options at the pinned defaults.
-Preserve opposing directions in the candidate by default. No reference core
+The candidate allows opposing directions by default. Lab's `ntsc` mode
+sets `retroflux_nes_audio=reference` for all suites, including battery,
+instead of the band-limited playback default. No reference core
 patches, input offsets or game-specific settings are required.
 
 | Acceptance suite | Inputs | Steps | First case to try |

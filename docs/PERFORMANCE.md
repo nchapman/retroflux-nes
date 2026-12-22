@@ -16,7 +16,9 @@ mise run lab -- --local retroflux.local.toml verify --json > .retroflux/bench/ve
 case, reference first, alternating order on paired trials. It writes the Lab's
 JSON report under `.retroflux/bench`, summarizes it with
 `tools/bench-summary.py` and cross-checks the lock and both core digests
-against `verify.json`. Reports stay private; Git ignores `.retroflux/`.
+against `verify.json`. This lock-based benchmark measures the band-limited
+playback default. Matching binary hashes do not verify that mix: the frozen
+suites select reference audio. Reports stay private; Git ignores `.retroflux/`.
 
 For an A/B run by hand, set `lock` to a local frozen lock file and `reference`
 and `candidate` to the same libraries authorized in the local configuration:
@@ -27,6 +29,7 @@ mise run lab -- --local retroflux.local.toml suite bench "$lock" \
 python3 tools/bench-summary.py "$bench_report" --verify .retroflux/bench/verify.json
 ```
 
+To measure the verified mix instead, add `--candidate-option retroflux_nes_audio=reference`.
 The named-suite form (`suite bench --suite ntsc`) times the candidate alone.
 Use all 50 `ntsc` cases from frame 1 through their endpoints (96,000 frames)
 for the standard battery; the seven `tas` cases add 211,776 frames of long
@@ -126,8 +129,8 @@ steps in the selected interval are timed, using counting sinks, in a
 release build **without** the `profile` feature. A separate release build
 with `--features profile` measures work in the same window. Both passes
 use the pinned SDK benchmark's full-replay AV/state digest and reject any
-disagreement. The benchmark API also performs an independent timing pass
-when it computes that digest; none of those extra timings enter the capture.
+disagreement. Timing, counters and digest replay all select reference audio,
+including for legacy workloads without an explicit mixer option.
 Neither a matching digest nor faster frame times replace reference replay.
 
 The `profile` feature is off by default. Its counters are thread-local,

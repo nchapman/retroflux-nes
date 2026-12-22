@@ -101,11 +101,12 @@ fn bandlimited_audio_resumes_the_same_pulse_and_rejects_cross_mode_states() {
         0xa9, 0x08, 0x8d, 0x03, 0x40, 0x4c, 0x14, 0x80,
     ]);
     let key = "retroflux_nes_audio";
-    let mut reference = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let mut reference =
+        TestHost::<Core>::load_with_options(Content::Bytes(&rom), &[(key, "reference")]).unwrap();
     let filtered = || {
         TestHost::<Core>::load_with_options(Content::Bytes(&rom), &[(key, "bandlimited")]).unwrap()
     };
-    let mut host = filtered();
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
     assert!(host.session().set_option(key, "reference").is_err());
     host.run_frames(3).unwrap();
     let state = host.capture_state().unwrap();

@@ -78,9 +78,8 @@ a case. For timing after correctness checks, see [bench](docs/PERFORMANCE.md).
 ## Core options
 
 Use the frontend's core options menu or pass these keys to the SDK's
-`NativeSession::load_with_options` and `set_option`. The defaults match the
-frozen NTSC routes. Settings belong to the host: reset and save-state
-restore don't change them.
+`NativeSession::load_with_options` and `set_option`. Settings belong to the host:
+reset and save-state restore don't change them.
 
 | Setting | Default | Other values |
 |---|---|---|
@@ -90,11 +89,15 @@ restore don't change them.
 | `retroflux_nes_sprite_limit` | `hardware` (8 per line) | `unlimited` (up to 64) |
 | `retroflux_nes_opposing_directions` | `allowed` | `neutral` |
 
-The startup-only `retroflux_nes_audio` option defaults to `reference`.
-Choose `bandlimited` to reduce high-frequency foldback from pulse and noise.
+The startup-only `retroflux_nes_audio` option defaults to `bandlimited` in
+both the native SDK and libretro to reduce high-frequency foldback from
+pulse and noise.
 This is an original 192 kHz intermediate mix with a 64-tap low-pass before
 48 kHz output, not FCEUmm High or Very High. It adds about 0.16 ms of delay.
-Restore states with the same mixer; existing states use `reference`.
+Restore states with the mixer that created them. For states made with the
+previous default, select `reference` and reload the cartridge before
+restoring. The Lab NTSC mode explicitly selects `reference` for frozen
+replays; everyday audio is not expected to match FCEUmm byte for byte.
 
 Other changes apply on the next frame. If the frontend rejects a live video mode
 change, reload the cartridge with the new settings. Cropping hides eight

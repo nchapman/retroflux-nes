@@ -5,15 +5,15 @@ use std::ops::Range;
 #[cfg(not(feature = "profile"))]
 use std::time::Instant;
 
+#[path = "compat/bench.rs"]
+mod benchmark;
+mod compat;
+use benchmark::Reference;
 use native_retroflux_nes::Core;
 use retroflux_core::{Host, Session};
 use retroflux_recording::Frame;
 use retroflux_sdk::{Content, CoreError, NativeSession, Step};
-use retroflux_test_host::{
-    AudioCount, LatestAv, VideoCount,
-    bench::{self, Inputs},
-    workload::{self, Limits},
-};
+use retroflux_test_host::{AudioCount, LatestAv, VideoCount, bench, workload::Limits};
 use serde_json::{Value, json};
 
 const LIMITS: Limits = Limits {
@@ -43,7 +43,7 @@ fn observe(
     #[cfg(feature = "profile")]
     use native_retroflux_nes::profile;
 
-    let mut session = NativeSession::<Core>::load(content)?;
+    let mut session = NativeSession::<Core>::load_with_options(content, compat::OPTIONS)?;
     let mut video = VideoCount::default();
     let mut audio = AudioCount::default();
     let mut av = LatestAv::default();
@@ -97,7 +97,7 @@ fn main() -> Result<(), CoreError> {
     if args.next().is_some() {
         return Err("usage: profile FIRST [FRAMES]".into());
     }
-    let routes = workload::read(io::stdin().lock(), env!("CARGO_PKG_NAME"), LIMITS)?;
+    let routes = compat::read(io::stdin().lock(), LIMITS)?;
     let mut out = io::stdout().lock();
     for route in routes {
         if route.mode != "ntsc" || route.group != "acceptance" {
@@ -108,9 +108,7 @@ fn main() -> Result<(), CoreError> {
         let name = format!("{}/{}", route.suite, route.id);
         let content = Content::Bytes(&rom);
         let mut row = observe(content, &script, range)?;
-        // The pinned SDK exposes verification via bench::run only. Discard
-        // its timing summary, especially in the instrumented binary.
-        let digest = bench::run::<Core>(&name, content, Inputs::Replay(&script))?.digest;
+        let digest = bench::replay_digest::<Reference>(&name, content, &script)?;
         row["digest"] = digest.into();
         row["name"] = name.into();
         row["content_id"] = route.content_id.into();

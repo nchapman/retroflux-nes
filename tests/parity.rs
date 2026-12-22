@@ -20,6 +20,13 @@ impl Parity {
 #[test]
 fn export_matches_native_through_input_reset_snapshots_and_battery() {
     let mut p = Parity::start(&[]);
+    let mixer = p
+        .session
+        .options()
+        .iter()
+        .find(|o| o.key == "retroflux_nes_audio")
+        .unwrap();
+    assert_eq!(mixer.value, "bandlimited");
     assert_eq!(p.exported.av.changes().len(), 1);
     assert_eq!(
         p.session.save_ram_size(&mut p.exported.host()).unwrap(),

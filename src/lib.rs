@@ -139,7 +139,7 @@ impl Emulator for Core {
         for &(key, value) in options {
             settings.set(key, value)?;
         }
-        if settings.bandlimited {
+        if !settings.reference_audio {
             machine.enable_bandlimited();
         }
         let state_bytes = machine.snapshot_size();

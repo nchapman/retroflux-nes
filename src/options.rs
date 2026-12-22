@@ -48,8 +48,8 @@ pub(crate) const OPTIONS: &[CoreOption] = &[
     CoreOption {
         key: AUDIO,
         description: "Audio mixer (restart)",
-        default: "reference",
-        values: &["reference", "bandlimited"],
+        default: "bandlimited",
+        values: &["bandlimited", "reference"],
     },
 ];
 
@@ -88,7 +88,7 @@ pub(crate) const METADATA: &[OptionMetadata] = &[
         key: AUDIO,
         category: "",
         info: "Band-limited reduces aliasing before 48 kHz output. Load states in the same mixer mode.",
-        labels: &["Reference", "Band-limited (4×)"],
+        labels: &["Band-limited (4×)", "Reference"],
     },
 ];
 
@@ -194,14 +194,14 @@ pub(crate) struct Settings {
     pub palette: Palette,
     pub palette_warning: bool,
     pub unlimited: bool,
-    pub bandlimited: bool,
+    pub reference_audio: bool,
     neutral: bool,
 }
 
 impl Settings {
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), CoreError> {
         match (key, value) {
-            (AUDIO, "reference" | "bandlimited") => self.bandlimited = value == "bandlimited",
+            (AUDIO, "reference" | "bandlimited") => self.reference_audio = value == "reference",
             (OVERSCAN, "cropped" | "full") => self.display.full = value == "full",
             (ASPECT, "reference") => self.display.aspect = Aspect::Reference,
             (ASPECT, "4:3") => self.display.aspect = Aspect::FourThree,

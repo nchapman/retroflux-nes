@@ -10,6 +10,7 @@ revision = "(SVN) fb919fb"
 sha256 = "f6a5441013fe5a807e8ad97273e3d980660f44aa632bd6af2079dfd392521fe8"
 
 [modes.ntsc]
+candidate_options = ["retroflux_nes_audio=reference"]
 player = "model"
 presets = "suites/gameplay/presets/ntsc.json"
 

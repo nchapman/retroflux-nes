@@ -101,6 +101,44 @@ Don't average percentiles. A lead of only a few percent can shift between runs.
 - `mise run check` runs all of these; `verify` and `suite transitions` are the
   differential tests against the pinned FCEUmm.
 
+## Band-limited FIR audit (baseline `f22311c`)
+
+A temporary counter scanned all 64 post-mix bins at each output on the six
+fast frozen inputs (13,727 frames). Of 10,962,898 windows, 5,028,678 (45.87%)
+were constant, including only 628,011 (5.73%) at zero. Eligibility varied from
+23.0% to 62.7% by input. These are upper bounds, not measured skips. The
+arm64 release export already used widening SIMD multiplies and a slice range
+check per window, not bounds checks per tap.
+
+The shortcut tests the four arriving bins and their predecessor, recording one
+bit per output. Sixteen successive matches prove all 64 bins are equal, even
+when a step lands exactly between groups. Resetting the mask at each frame
+can only miss opportunities. The symmetric taps sum to 131,072, so shifting
+the convolution by 15 returns exactly four times the common bin. Only the FIR
+is skipped: expansion sound is already mixed and both feedback stages still
+run, including during silence.
+
+Compare release exports in fresh Lab bench workers with
+`retroflux_nes_audio=bandlimited` explicitly selected. Replay from power-on,
+alternate A/B and B/A by input and sweep, sum elapsed times over all six
+inputs and divide by total frames. Report the median paired percentage change
+and its median absolute deviation (MAD), not the ratio of median times.
+
+On arm64 with Rust 1.99.0, the first 36 paired sweeps under concurrent build
+load were inconclusive (-0.24%, MAD 8.47 percentage points). Three repeat
+batches of 16, 20 and 20 sweeps gave -0.61%, -1.81% and -1.56% respectively.
+Across those repeats the whole core took 70.72 vs 69.55 microseconds/frame
+(medians), with a paired change of -1.50% (MAD 0.93 points, faster in 47/56).
+Including the noisy batches gives -1.26% (MAD 2.08 points, faster in 66/92).
+Keep the shortcut for this aggregate win; the two least constant inputs had
+changes smaller than their MADs. This is not evidence for a universal speedup.
+
+Separate audio probes compared every PCM byte and the complete report
+(including BLAKE3 digest, rate and pair count) against baseline. Both
+`bandlimited` and `reference` matched on all six inputs at 48,000 Hz,
+10,962,898 stereo pairs per mode. The acceptance suite checks `reference`;
+it cannot establish equivalence of the enhanced mix.
+
 ## Native frame profiles
 
 For work counters alongside per-frame **native SDK** times, use existing

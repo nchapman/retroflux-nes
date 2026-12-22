@@ -513,9 +513,25 @@ impl Apu {
         let mut samples = std::mem::take(&mut self.samples);
         samples.clear();
         samples.reserve(nslots);
+        // One bit per output: start conservatively on every frame.
+        let mut flat = 0u16;
         for i in 0..nslots {
             let level = if self.bandlimited {
-                decimate(&self.wave[4 * i..4 * i + 64])
+                let window = &self.wave[4 * i..4 * i + 64];
+                // Each step checks four new bins against their predecessor. After
+                // 16 consecutive matches the entire window is constant, so the
+                // normalized FIR reduces to its DC gain. Still advance both IIRs.
+                let last = window[63];
+                let same = (window[59] == last)
+                    & (window[60] == last)
+                    & (window[61] == last)
+                    & (window[62] == last);
+                flat = (flat << 1) | u16::from(same);
+                if flat == u16::MAX {
+                    4 * last
+                } else {
+                    decimate(window)
+                }
             } else {
                 std::mem::take(&mut self.wave[i])
             };
@@ -1175,6 +1191,38 @@ mod tests {
                 .map(|&c| if (c > 0) == positive { peak } else { 0 })
                 .collect();
             check(&window);
+        }
+    }
+
+    #[test]
+    fn flat_windows_keep_full_fir_feedback_and_expansion_audio() {
+        for bin in 0..4 {
+            let mut apu = Apu::power();
+            apu.bandlimited = true;
+            apu.acc1 = 123_456_789;
+            apu.acc2 = -7_654_321;
+            // Long DC plateaus interrupted by an aligned step, a one-bin
+            // disturbance in each possible position, and MMC5 pulse + PCM.
+            apu.add_run(0, 64 * 16, 1200);
+            apu.wave[HISTORY + 32 * 4 + bin] += 4096;
+            apu.mmc5_write(0x11, 0x80, 4000);
+            apu.mmc5_write(0x00, 0x8f, 6000);
+            apu.mmc5_write(0x02, 7, 6000);
+            apu.mmc5_write(0x03, 0, 6000);
+            apu.flush_mmc5(0, 9000);
+            apu.flush_pcm(9000);
+
+            // Feed the unconditionally convolved levels to the same recursive
+            // filter via its direct input path, including the trailing silence.
+            let mut full = apu.clone();
+            full.bandlimited = false;
+            for i in 0..300 {
+                full.wave[i] = decimate(&apu.wave[4 * i..4 * i + 64]);
+            }
+            full.emit(300);
+            apu.emit(300);
+            assert_eq!(apu.samples, full.samples);
+            assert_eq!((apu.acc1, apu.acc2), (full.acc1, full.acc2));
         }
     }
 

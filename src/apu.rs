@@ -34,7 +34,11 @@ const HISTORY: usize = 2 * FIR.len() - 4;
 fn decimate(window: &[i64]) -> i64 {
     let mut sum = 0;
     for (i, coefficient) in FIR.iter().enumerate() {
-        sum += coefficient * (window[i] + window[63 - i]);
+        // Four ticks below 4096 each per bin, even with another bin's
+        // worth of restored data, fit easily in i32 as a pair. This lets
+        // SIMD use widening multiplies without narrowing the accumulator.
+        let pair = (window[i] + window[63 - i]) as i32;
+        sum += coefficient * i64::from(pair);
     }
     round_shift::<15>(sum)
 }
@@ -1148,6 +1152,30 @@ mod tests {
         }
         apu.frame_end(fc, &mut no_prg);
         apu.samples.iter().map(|s| s.left).collect()
+    }
+
+    #[test]
+    fn decimation_matches_full_width_convolution() {
+        // Include a prefilled snapshot bin plus a full frame's contribution
+        // to that bin. Large positive lobes can overflow an i32 sum.
+        let peak = 2 * (4 * 4096 - 1);
+        let taps: Vec<_> = FIR.iter().chain(FIR.iter().rev()).copied().collect();
+        let check = |window: &[i64]| {
+            let sum: i64 = window.iter().zip(&taps).map(|(x, c)| x * c).sum();
+            assert_eq!(decimate(window), round_shift::<15>(sum));
+        };
+        for i in 0..64 {
+            let mut impulse = [0; 64];
+            impulse[i] = peak;
+            check(&impulse);
+        }
+        for positive in [false, true] {
+            let window: Vec<_> = taps
+                .iter()
+                .map(|&c| if (c > 0) == positive { peak } else { 0 })
+                .collect();
+            check(&window);
+        }
     }
 
     #[test]

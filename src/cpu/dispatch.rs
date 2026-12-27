@@ -65,7 +65,10 @@ impl Cpu {
             JmpIndirect(0x6c) => self.jmp_indirect(bus),
             Branch("flag:r2 set:bool 10000") => self.branch(bus, flag, set),
             Php(0x08) => self.push(bus, self.p | B | U),
-            Plp(0x28) => self.p = self.pull(bus),
+            Plp(0x28) => {
+                let status = self.pull(bus);
+                self.set_status_late(status);
+            }
             Pha(0x48) => self.push(bus, self.a),
             Pla(0x68) => {
                 let x = self.pull(bus);
@@ -83,8 +86,8 @@ impl Cpu {
             Txs(0x9a) => self.s = self.x,
             Clc(0x18) => self.p &= !C,
             Sec(0x38) => self.p |= C,
-            Cli(0x58) => self.p &= !I,
-            Sei(0x78) => self.p |= I,
+            Cli(0x58) => self.set_status_late(self.p & !I),
+            Sei(0x78) => self.set_status_late(self.p | I),
             Clv(0xb8) => self.p &= !V,
             Cld(0xd8) => self.p &= !D,
             Sed(0xf8) => self.p |= D,

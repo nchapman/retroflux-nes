@@ -14,9 +14,11 @@ Play Nintendo Entertainment System cartridges in Retroflux, RetroArch or another
    NES 2.0). No BIOS is required. You can use two standard NES controllers.
 
 The core uses NTSC timing only. It supports NROM (0), MMC1 (1), UxROM (2),
-CNROM (3), MMC3 (4), MMC5 (5) and AxROM (7). Not every board variant or
-ROM size works. MMC5 graphics support is partial. The core doesn't emulate
-the Famicom Disk System or special peripherals.
+CNROM (3), MMC3 (4), MMC5 (5) and AxROM (7). On `main`, it also supports
+8 KiB NROM and mappers 13, 32, 33, 48, 66, 70, 75, 78, 87, 89, 93, 140,
+152, 180, 184, 206 and 210. Not every board variant or ROM size works.
+MMC5 graphics support is partial. The core doesn't emulate the Famicom
+Disk System or special peripherals.
 
 ## Saves
 

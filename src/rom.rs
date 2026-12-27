@@ -23,7 +23,7 @@ pub enum Mirroring {
 pub struct Rom {
     /// Optional power-on data for CPU addresses `$7000-$71FF`.
     pub trainer: Option<Box<[u8; TRAINER]>>,
-    /// PRG ROM bytes, a multiple of 16 KiB.
+    /// PRG ROM bytes, normally a multiple of 16 KiB.
     pub prg: Vec<u8>,
     /// CHR ROM bytes, a multiple of 8 KiB; empty when CHR RAM is used.
     pub chr: Vec<u8>,
@@ -151,19 +151,21 @@ fn mapper_number(header: &[u8], nes2: bool) -> u16 {
     mapper
 }
 
-/// PRG and CHR sizes in bytes. A high nibble of `$F` selects the unsupported
+/// PRG and CHR sizes in bytes. A high nibble of `$F` selects the
 /// exponent/multiplier encoding, not a large linear bank count.
+/// Support the 8 KiB NROM form (2^13 bytes, multiplier one).
 fn rom_sizes(header: &[u8], nes2: bool) -> Result<(usize, usize), RomError> {
     if nes2 {
         let prg_msb = (header[9] & 0x0f) as usize;
         let chr_msb = ((header[9] >> 4) & 0x0f) as usize;
-        if prg_msb == 0x0f {
-            return Err(RomError::BadPrgSize);
-        }
+        let prg = match prg_msb {
+            15 if header[4] == 13 << 2 => 8192,
+            15 => return Err(RomError::BadPrgSize),
+            _ => (prg_msb << 8 | header[4] as usize) * PRG_BANK,
+        };
         if chr_msb == 0x0f {
             return Err(RomError::BadChrSize);
         }
-        let prg = (prg_msb << 8 | header[4] as usize) * PRG_BANK;
         let chr = (chr_msb << 8 | header[5] as usize) * CHR_BANK;
         Ok((prg, chr))
     } else {

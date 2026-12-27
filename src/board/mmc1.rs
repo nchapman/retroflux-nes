@@ -93,6 +93,16 @@ impl Mmc1 {
         bank & (prg_len >> 14).wrapping_sub(1) & 0x1f
     }
 
+    // The competition board sees both CHR page selects in order; the
+    // second one leaves the outer PRG bank and timer gate on the pins.
+    pub(super) fn competition_pins(&self) -> [u8; 2] {
+        if self.regs[0] & 16 == 0 {
+            [self.regs[1] & 30, self.regs[1] | 1]
+        } else {
+            [self.regs[1], self.regs[2]]
+        }
+    }
+
     pub(super) fn ram_enabled(&self) -> bool {
         self.regs[3] & 0x10 == 0
     }

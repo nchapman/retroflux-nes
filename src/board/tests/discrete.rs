@@ -2,7 +2,7 @@ use super::*;
 use crate::snapshot::{Pack, Reader};
 
 // Each 8 KiB CPU and 1 KiB PPU page identifies itself, even in pairs.
-fn pages(mapper: u8) -> Cartridge {
+pub(super) fn pages(mapper: u8) -> Cartridge {
     let mut image = vec![0; 16 + 0x20000 + 0x20000];
     image[..8].copy_from_slice(&[
         b'N',
@@ -300,7 +300,7 @@ fn mapper34_nina_and_bnrom_bank_windows() {
     assert_eq!(c.cpu_read(0x8000), 12);
 }
 
-fn variant(mapper: u8, submapper: u8) -> Rom {
+pub(super) fn variant(mapper: u8, submapper: u8) -> Rom {
     let mut image = vec![0; 16 + 0x20000 + 0x10000];
     image[..9].copy_from_slice(&[
         b'N',
@@ -337,14 +337,8 @@ fn vrc2_address_lines_and_microwire_latch() {
 }
 
 #[test]
-fn vrc2_ram_replaces_pins_but_vrc4_boards_stay_rejected() {
+fn vrc2_ram_replaces_pins() {
     for mapper in [23, 25] {
-        for sub in [0, 1, 2] {
-            assert!(matches!(
-                Cartridge::new(&variant(mapper, sub)),
-                Err(crate::rom::RomError::UnsupportedMapper(_))
-            ));
-        }
         let mut rom = variant(mapper, 3);
         rom.prg_ram_save = 8192;
         rom.battery = true;

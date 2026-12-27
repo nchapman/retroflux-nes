@@ -15,18 +15,27 @@ Play Nintendo Entertainment System cartridges in Retroflux, RetroArch or another
 
 The core uses NTSC timing only. It supports NROM (0), MMC1 (1), UxROM (2),
 CNROM (3), MMC3 (4), MMC5 (5) and AxROM (7). On `main`, it also supports
-8 KiB NROM and mappers 13, 22, 32, 33, 34, 48, 66, 70, 75, 76, 78, 80,
-82, 87, 88, 89, 93, 118, 119, 140, 152, 154, 155, 180, 184, 206 and 210.
-For 23 and 25, only NES 2.0 submapper 3 (VRC2) is supported, not VRC4.
+8 KiB NROM and mappers 9, 10, 13, 16, 18, 19, 21, 22, 23, 25, 26, 32,
+33, 34, 48, 65–70, 72, 75–78, 80, 82, 85, 87–89, 93, 95, 96, 105, 118,
+119, 140, 152–155, 157, 159, 180, 184, 185, 188, 206 and 210. For 23 and
+25, NES 2.0 submapper 3 selects VRC2; submappers 0–2 select VRC4.
 Mapper 119 requires 64 KiB of CHR ROM. Not every board variant or ROM size works.
-MMC5 graphics support is partial. The core doesn't emulate the Famicom
-Disk System or special peripherals.
+
+Expansion audio includes N163 wavetable, VRC6B pulse and saw, VRC7 FM and
+Sunsoft 5B tones (not noise or envelopes). MMC5 graphics support is partial.
+The core doesn't emulate the Famicom Disk System or special peripherals.
+Datach runs with the scanner idle; there is no barcode, drawing tablet or
+karaoke microphone input. The competition timer uses the default DIP setting.
 
 ## Saves
 
-The frontend manages battery-backed in-game saves separately from save
+The frontend manages battery-backed and EEPROM saves separately from save
 states. Loading a state won't roll back the live battery data. Back up
 in-game saves separately and restore states with the same cartridge and mixer.
+
+Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
+Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM
+as a battery save; its 128-byte sound RAM belongs to save states only.
 
 **Moving from v0.2.1 to `main`?** The release uses reference audio and has
 no mixer setting. On `main`, select `reference` under **Audio mixer** and

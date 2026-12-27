@@ -123,7 +123,9 @@ pub fn parse(bytes: &[u8]) -> Result<Rom, RomError> {
     let chr_end = prg_end.checked_add(chr_size).ok_or(RomError::Truncated)?;
     let prg = bytes.get(offset..prg_end).ok_or(RomError::Truncated)?;
     let chr = bytes.get(prg_end..chr_end).ok_or(RomError::Truncated)?;
-    if prg_size == 0 || !prg_size.is_power_of_two() {
+    // The Sunsoft-4 iNES dump can carry a ninth 16 KiB game bank.
+    // Keep its real length here so CHR starts after the extra bank.
+    if !prg_size.is_power_of_two() && !(mapper == 68 && prg_size == 9 * PRG_BANK) {
         return Err(RomError::BadPrgSize);
     }
     Ok(Rom {

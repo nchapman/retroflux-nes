@@ -2,7 +2,9 @@
 //! 32.c, 33.c, vrc1.c, 206_486.c and n106.c (mapper 210 only).
 //! Also 34.c, 80.c, 82_552.c and 88.c (CaH4e3, Xodnizel, GPL-2.0-or-later).
 //! VRC2: 21_22_23_25.c, asic_vrc2and4.c and cartram.c (NewRisingSun,
-//! GPL-2.0-or-later). No VRC4 swap or IRQ registers.
+//! GPL-2.0-or-later). VRC4 swap and IRQ registers live in `cycle`.
+//! PPU latches: fb919fb boards/mmc2and4.c, 96.c, 80.c (BERO,
+//! Xodnizel, CaH4e3; GPL-2.0-or-later).
 //! Keep raw register values: writes to a mode register can reinterpret them.
 
 use crate::rom::Mirroring;
@@ -13,7 +15,8 @@ pub(super) struct Banks {
     prg: [u8; 3],
     chr: [u8; 8],
     mode: u8,
-    // TC0690 scanline counter, independent of the MMC3 counter.
+    // TC0690 scanline counter. PPU-latched boards use count instead
+    // for the two pattern selects (9/10) or last fetch page (95/96).
     reload: u8,
     count: u8,
     enabled: bool,
@@ -34,6 +37,10 @@ impl Banks {
     pub(super) fn power(mapper: u16) -> Self {
         let mut banks = Self::default();
         match mapper {
+            9 | 10 => {
+                banks.mode = 1;
+                banks.count = 3;
+            }
             22 => banks.chr = [0, 0, 1, 1, 2, 2, 3, 3],
             23 | 25 => banks.chr = [0, 1, 2, 3, 4, 5, 6, 7],
             33 | 48 => banks.mode = 0x40, // horizontal until programmed
@@ -47,7 +54,15 @@ impl Banks {
 
     pub(super) fn mirroring(&self, mapper: u16, header: Mirroring) -> Mirroring {
         let horizontal = match mapper {
-            22 | 23 | 25 | 32 | 75 => self.mode & 1 != 0,
+            95 => {
+                return if self.chr[usize::from(self.count & 7)] & 32 != 0 {
+                    Mirroring::SingleScreen1
+                } else {
+                    Mirroring::SingleScreen0
+                };
+            }
+            96 => return Mirroring::SingleScreen0,
+            9 | 10 | 22 | 23 | 25 | 32 | 75 => self.mode & 1 != 0,
             33 | 48 => self.mode & 0x40 != 0,
             80 | 82 => self.mode & 1 == 0,
             154 if self.mode & 0x40 != 0 => return Mirroring::SingleScreen1,
@@ -74,6 +89,15 @@ impl Banks {
         if mapper == 32 && self.mode & 2 != 0 && matches!(slot, 0 | 2) {
             slot ^= 2;
         }
+        if mapper == 9 && slot > 0 {
+            return (len / 8192 + slot).wrapping_sub(4) & (len / 8192 - 1);
+        }
+        if mapper == 10 && slot < 2 {
+            return usize::from(self.prg[0]) * 2 + slot;
+        }
+        if mapper == 96 {
+            return usize::from(self.mode & 3) * 4 + slot;
+        }
         if mapper == 34 {
             return usize::from(self.prg[0]) * 4 + slot;
         }
@@ -91,6 +115,26 @@ impl Banks {
             page ^= 4;
         }
         match mapper {
+            9 | 10 => {
+                let half = page / 4;
+                let bank = half * 2 + usize::from((self.count >> half) & 1);
+                (usize::from(self.chr[bank]), 4096)
+            }
+            95 => {
+                let bank = self.chr[page] & 31;
+                (
+                    usize::from(if page < 4 {
+                        bank & 30 | (page as u8 & 1)
+                    } else {
+                        bank
+                    }),
+                    1024,
+                )
+            }
+            96 => (
+                usize::from((self.mode & 4) | if page < 4 { self.count & 3 } else { 3 }),
+                4096,
+            ),
             34 => (usize::from(self.chr[page / 4]), 4096),
             33 | 48 | 80 | 82 | 88 | 154 | 206 if page < 4 => {
                 (usize::from(self.chr[page / 2]), 2048)
@@ -108,6 +152,19 @@ impl Banks {
     pub(super) fn write(&mut self, mapper: u16, addr: u16, value: u8) {
         let region = addr >> 12;
         match mapper {
+            9 | 10 => match region {
+                10 => self.prg[0] = value & 15,
+                11..=14 => self.chr[usize::from(region - 11)] = value & 31,
+                15 => self.mode = value,
+                _ => {}
+            },
+            95 if region == 8 && addr & 1 == 0 => self.mode = value & 7,
+            95 if region == 8 => match usize::from(self.mode & 7) {
+                i @ 0..=1 => self.chr[2 * i..2 * i + 2].fill(value),
+                i @ 2..=5 => self.chr[i + 2] = value,
+                i => self.prg[i - 6] = value,
+            },
+            96 => self.mode = value,
             22 | 23 | 25 => self.write_vrc2(mapper, addr, value),
             32 | 75 => match region {
                 8 | 10 => self.prg[usize::from((region - 8) / 2)] = value,
@@ -148,6 +205,23 @@ impl Banks {
             },
             _ => {}
         }
+    }
+
+    pub(super) fn observe(&mut self, mapper: u16, addr: u16) -> bool {
+        let next = match mapper {
+            9 | 10 if matches!(addr & 0xeff0, 0x0fd0 | 0x0fe0) => {
+                let bit = 1 << ((addr >> 12) & 1);
+                if addr & 32 != 0 {
+                    self.count | bit
+                } else {
+                    self.count & !bit
+                }
+            }
+            95 if addr < 8192 => (addr >> 10) as u8,
+            96 if addr & 0x3000 == 0x2000 => (addr >> 8) as u8 & 3,
+            _ => return false,
+        };
+        std::mem::replace(&mut self.count, next) != next
     }
 
     fn write_vrc2(&mut self, mapper: u16, addr: u16, value: u8) {

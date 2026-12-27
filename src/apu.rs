@@ -13,7 +13,7 @@ use retroflux_dsp::round_shift;
 use retroflux_sdk::StereoSample;
 
 const SOUNDTSINC: u64 = 152_727;
-const NESINCSIZE: i64 = 305_454;
+pub(crate) const NESINCSIZE: i64 = 305_454;
 const VMUL: i64 = 175_964;
 const MUL1: i64 = 128;
 const MUL2: i64 = 32;
@@ -34,7 +34,7 @@ const HISTORY: usize = 2 * FIR.len() - 4;
 fn decimate(window: &[i64]) -> i64 {
     let mut sum = 0;
     for (i, coefficient) in FIR.iter().enumerate() {
-        // Four ticks below 4096 each per bin, even with another bin's
+        // Four ticks including expansion sound per bin, even with another bin's
         // worth of restored data, fit easily in i32 as a pair. This lets
         // SIMD use widening multiplies without narrowing the accumulator.
         let pair = (window[i] + window[63 - i]) as i32;
@@ -1038,25 +1038,32 @@ impl Apu {
     // Only a fractional output slot survives a frame. Bound the saved
     // amplitudes before the filter multiplies them, and the timer phases
     // before entering any reload loop.
-    pub(crate) fn validate_snapshot(&self) -> crate::snapshot::Result<()> {
+    pub(crate) fn validate_snapshot(&self, mapper: u16) -> crate::snapshot::Result<()> {
         use crate::snapshot::SnapshotError;
-        // Even all pulse, TND, PCM and expansion channels at maximum
-        // produce less than 4096 per tick, summed over 16 ticks per slot.
-        const MAX_SLOT: i64 = 4096 * 16;
-        const MAX_FILTER: u64 = (MAX_SLOT * VMUL) as u64;
+        // The base APU and tone/wavetable expansions together produce
+        // less than 4096 per tick, summed over 16 ticks per slot.
+        // VRC7 adds a biased sample (at most 2 * (32768 + 6*2047))
+        // on top of the APU. Bound carried FIR history accordingly.
+        let max_slot = 4096 * 16
+            + if mapper == 85 {
+                2 * (32768 + 6 * 2047)
+            } else {
+                0
+            };
+        let max_filter = (max_slot * VMUL) as u64;
         let rem = self.sq_chbc;
         let limit = if self.bandlimited {
-            MAX_SLOT / 4
+            max_slot / 4
         } else {
-            MAX_SLOT
+            max_slot
         };
         if rem >= 16
             || self.tnd_chbc != rem
             || self.mmc5.bc != [rem; 3]
             || self.offs != ((SOUNDTSINC * u64::from(rem)) >> 16) as u32
             || self.wave.iter().any(|&w| !(0..limit).contains(&w))
-            || self.acc1.unsigned_abs() > MAX_FILTER
-            || self.acc2.unsigned_abs() > MAX_FILTER
+            || self.acc1.unsigned_abs() > max_filter
+            || self.acc2.unsigned_abs() > max_filter
         {
             return Err(SnapshotError::Value("mixer"));
         }
@@ -1110,13 +1117,48 @@ impl Apu {
     /// first, as the reference does before flushing. Returns any DMC DMA
     /// cycles that stalled the CPU at the frame boundary.
     pub fn frame_end(&mut self, fc: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
+        let dma = self.settle(fc, prg);
+        self.mix(fc + dma);
+        dma
+    }
+
+    pub(crate) fn cartridge_frame_end(
+        &mut self,
+        fc: u32,
+        cart: &mut crate::board::Cartridge,
+    ) -> u32 {
+        let dma = self.settle(fc, &mut |a| cart.cpu_read(a));
+        cart.flush_audio(self, fc + dma, None);
+        self.mix(fc + dma);
+        dma
+    }
+
+    pub(crate) fn expansion_end(&self, ts: u32) -> u32 {
+        ((u64::from(ts + self.offs) << 16) / SOUNDTSINC) as u32
+    }
+
+    pub(crate) fn expansion_add(&mut self, tick: u32, level: i64) {
+        let index = if self.bandlimited {
+            HISTORY + (tick >> 2) as usize
+        } else {
+            (tick >> 4) as usize
+        };
+        if let Some(w) = self.wave.get_mut(index) {
+            *w += level;
+        }
+    }
+
+    fn settle(&mut self, fc: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
         let pending = std::mem::take(&mut self.acc);
-        let dma = if pending != 0 {
+        if pending != 0 {
             self.hook(pending, fc, prg)
         } else {
             0
-        };
-        let ts = fc + dma + self.offs;
+        }
+    }
+
+    fn mix(&mut self, fc: u32) {
+        let ts = fc + self.offs;
         self.flush_squares(ts);
         self.flush_tnd(ts);
         self.flush_mmc5(0, ts);
@@ -1142,7 +1184,6 @@ impl Apu {
         self.tnd_chbc = rem;
         self.mmc5.bc = [rem; 3];
         self.offs = ((SOUNDTSINC * rem as u64) >> 16) as u32;
-        dma
     }
 }
 
@@ -1708,18 +1749,18 @@ mod tests {
             write(&mut apu, reg, value);
         }
         clock_frame(&mut apu, 29781, |_, _| {});
-        apu.validate_snapshot().unwrap();
+        apu.validate_snapshot(0).unwrap();
         let mut bad = apu.clone();
         bad.dmc_period = 0;
-        assert!(bad.validate_snapshot().is_err());
+        assert!(bad.validate_snapshot(0).is_err());
         let mut bad = apu.clone();
         bad.noise_period = 16;
-        assert!(bad.validate_snapshot().is_err());
+        assert!(bad.validate_snapshot(0).is_err());
         let mut bad = apu.clone();
         bad.mmc5.vcount[1] = i64::MIN;
-        assert!(bad.validate_snapshot().is_err());
+        assert!(bad.validate_snapshot(0).is_err());
         apu.reset();
-        apu.validate_snapshot().unwrap();
+        apu.validate_snapshot(0).unwrap();
     }
 
     #[test]

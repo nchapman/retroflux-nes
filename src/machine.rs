@@ -60,7 +60,8 @@ fn content_identity(rom: &Rom) -> u64 {
     // v1 concatenates the two ROMs. With CHR ROM present there is only
     // one power-of-two split with PRG >= CHR. Preserve that identity and
     // disambiguate smaller PRG images. CHR RAM has a different record size.
-    if rom.chr.len() > rom.prg.len() {
+    // Sunsoft-4 also accepts a non-power-of-two ninth PRG bank.
+    if rom.chr.len() > rom.prg.len() || !rom.prg.len().is_power_of_two() {
         fold(&(rom.prg.len() as u64).to_le_bytes());
     }
     if let Some(trainer) = &rom.trainer {
@@ -177,7 +178,7 @@ impl Machine {
         &self.ram
     }
 
-    /// The cartridge's battery-backed work RAM, empty without a battery.
+    /// Cartridge save storage, including serial EEPROM where present.
     pub fn save_ram(&self) -> &[u8] {
         self.cart.save_ram()
     }
@@ -282,7 +283,7 @@ impl Machine {
         {
             return Err(SnapshotError::Value("frame clock"));
         }
-        self.apu.validate_snapshot()?;
+        self.apu.validate_snapshot(self.cart.mapper())?;
         self.ppu.validate_snapshot()
     }
 
@@ -370,7 +371,7 @@ impl Machine {
         let ran = (self.cpu.ts - self.frame_end_ts) as u32;
         // A DMC DMA at the boundary extends the reference's timestamp; the PPU
         // does not run those cycles, so the dot origin follows the CPU.
-        let dma = self.apu.frame_end(ran, &mut |a| self.cart.cpu_read(a));
+        let dma = self.apu.cartridge_frame_end(ran, &mut self.cart);
         self.cpu.ts += u64::from(dma);
         self.cpu.hook_ts += u64::from(dma);
         #[cfg(feature = "profile")]
@@ -537,7 +538,9 @@ impl BusView<'_> {
     }
 
     fn idle(&mut self, cpu: &mut Cpu, next: u64) {
-        if !cpu.can_idle()
+        // Folding across an active cartridge timer could skip an IRQ edge.
+        if self.cart.timer_running()
+            || !cpu.can_idle()
             || self.ppu.nmi_delayed
             || (self.apu.irq() | self.cart.irq_level()) != cpu.irq_line
         {
@@ -614,6 +617,9 @@ impl BusView<'_> {
             0x4015 => self.apu.status(),
             0x4000..=0x4017 => *self.open_bus,
             0x4020..=0x5fff => self.cart.register_read(addr).unwrap_or(*self.open_bus),
+            0x6000..=0x7fff if matches!(self.cart.mapper(), 16 | 157 | 159) => {
+                self.cart.serial_read(*self.open_bus)
+            }
             _ if self.cart.cpu_mapped(addr) => self.cart.cpu_read(addr),
             _ => *self.open_bus,
         }
@@ -717,6 +723,9 @@ impl Bus for BusView<'_> {
     }
 
     fn sound_tick(&mut self, cycles: u32, ts: u64) -> u32 {
+        if self.cart.clock_cpu(cycles) {
+            self.poll_devices = true;
+        }
         if !self.apu.accumulate(cycles) {
             return 0;
         }
@@ -765,7 +774,14 @@ impl BusView<'_> {
                     let dots = self.dots(ts);
                     self.ppu.line_update(dots, self.cart);
                 }
+                let per_ts = (ts - self.frame_end_ts) as u32;
+                if self.cart.mapper() != 26 {
+                    self.cart.flush_audio(self.apu, per_ts, Some(addr));
+                }
                 self.cart.cpu_write(addr, value, ts);
+                if self.cart.mapper() == 26 {
+                    self.cart.flush_audio(self.apu, per_ts, Some(addr));
+                }
             }
         }
     }
@@ -1184,6 +1200,103 @@ mod tests {
     }
 
     #[test]
+    fn expansion_sound_resumes_at_the_same_phase_in_both_mixers() {
+        for (mapper, registers) in [
+            (
+                19,
+                &[
+                    (0xf800, 0x80),
+                    (0x4800, 0x0f),
+                    (0xf800, 0xf8),
+                    (0x4800, 0x40),
+                    (0x4800, 0),
+                    (0x4800, 0x60),
+                    (0x4800, 0),
+                    (0x4800, 0xfc),
+                    (0x4800, 0),
+                    (0x4800, 0),
+                    (0x4800, 15),
+                ][..],
+            ),
+            (
+                26,
+                &[
+                    (0x9000, 0x3f),
+                    (0x9002, 120),
+                    (0x9001, 128),
+                    (0xb000, 27),
+                    (0xb002, 90),
+                    (0xb001, 128),
+                ],
+            ),
+            (69, &[(0xc000, 0), (0xe000, 21), (0xc000, 8), (0xe000, 15)]),
+            (
+                85,
+                &[
+                    (0x9010, 0x30),
+                    (0x9030, 0x10),
+                    (0x9010, 0x10),
+                    (0x9030, 100),
+                    (0x9010, 0x20),
+                    (0x9030, 0x17),
+                ],
+            ),
+        ] {
+            let mut image = cnrom_rom();
+            image.mapper = mapper;
+            let mut program = Vec::new();
+            for &(addr, value) in registers {
+                program.extend([0xa9, value, 0x8d, addr as u8, (addr >> 8) as u8]);
+            }
+            program.extend([0x4c, program.len() as u8, 0xe0]);
+            image.prg[0x6000..0x6000 + program.len()].copy_from_slice(&program);
+            image.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0xe0]);
+            for bandlimited in [false, true] {
+                let mut m = Machine::new(&image).unwrap();
+                if bandlimited {
+                    m.enable_bandlimited();
+                }
+                for _ in 0..8 {
+                    m.run_frame();
+                }
+                let checkpoint = m.snapshot();
+                m.run_frame();
+                let audio = m.samples().to_vec();
+                assert!(
+                    audio.windows(2).filter(|w| w[0].left != w[1].left).count() > 100,
+                    "mapper {mapper}"
+                );
+                m.restore(&checkpoint).unwrap();
+                m.run_frame();
+                assert_eq!(
+                    StereoSample::as_pairs(&audio),
+                    StereoSample::as_pairs(m.samples())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn namco_timer_interrupts_a_self_jump() {
+        let mut image = cnrom_rom();
+        image.mapper = 19;
+        let code = [
+            0x78, 0xa9, 0, 0x85, 0, // SEI; clear $00
+            0x8d, 0, 0x50, 0xa9, 0xff, 0x8d, 0, 0x58, // count from $7f00
+            0x58, 0x4c, 0x0e, 0xe0, // CLI; JMP to itself
+            0xe6, 0, 0xa9, 0, 0x8d, 0, 0x58, 0x40, // count IRQ, acknowledge and return
+        ];
+        image.prg[0x6000..0x6000 + code.len()].copy_from_slice(&code);
+        image.prg[0x7ffc..].copy_from_slice(&[0, 0xe0, 0x11, 0xe0]);
+        let mut fast = Machine::new(&image).unwrap();
+        let mut exact = fast.clone();
+        fast.run_frame();
+        exact.run::<false>();
+        assert_eq!(fast.system_ram()[0], 1);
+        assert!(fast.snapshot() == exact.snapshot());
+    }
+
+    #[test]
     fn scheduled_execution_matches_single_steps_across_dma_nmi_irq_and_reset() {
         let mut rom = cnrom_rom();
         let code = [
@@ -1581,6 +1694,20 @@ mod tests {
         );
         target.restore(&snap).unwrap();
         assert_ne!(format!("{target:?}"), fresh_image());
+    }
+
+    #[test]
+    fn sunsoft_extra_bank_is_part_of_the_state_identity() {
+        let mut rom = cnrom_rom();
+        rom.mapper = 68;
+        rom.prg.resize(9 * 16384, 0);
+        rom.chr.resize(8192, 0);
+        let mut other = rom.clone();
+        other.chr.splice(..0, other.prg.drain(8 * 16384..));
+        let mut target = Machine::new(&rom).unwrap();
+        target.restore(&target.snapshot()).unwrap();
+        let wrong = Machine::new(&other).unwrap().snapshot();
+        assert_eq!(target.restore(&wrong), Err(SnapshotError::Content));
     }
 
     #[test]

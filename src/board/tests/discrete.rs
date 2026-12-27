@@ -184,3 +184,252 @@ fn irem_does_not_decode_vrc1_chr_registers() {
     c.cpu_write(0x8000, 2, 2);
     assert_eq!(c.ppu_read_bg(0, false), 3);
 }
+
+#[test]
+fn x1_005_has_a_keyed_256_byte_window_and_paired_prg_registers() {
+    let mut c = pages(80);
+    assert!(!c.cpu_mapped(0x7eff));
+    assert!(c.cpu_mapped(0x7f00));
+    c.cpu_write(0x7f00, 1, 0);
+    assert_eq!(c.cpu_read(0x7f00), 0xff);
+    c.cpu_write(0x7ef8, 0xa3, 1);
+    assert_eq!(c.cpu_read(0x7f00), 0);
+    c.cpu_write(0x7fff, 12, 2);
+    c.cpu_write(0x7eff, 9, 3);
+    c.cpu_write(0x7ef0, 0x87, 4);
+    c.cpu_write(0x7ef6, 1, 5);
+    let saved = c.record();
+    c.cpu_write(0x7ef8, 0, 6);
+    assert_eq!(c.cpu_read(0x7fff), 0xff);
+    c.get(&mut Reader::new(&saved)).unwrap();
+    c.reset();
+    assert_eq!(c.cpu_read(0x7fff), 12);
+    assert_eq!(c.cpu_read(0xc000), 9);
+    assert_eq!(c.ppu_read_sprite(0x400), 7);
+    assert_eq!(c.mirroring(), Mirroring::Vertical);
+}
+
+#[test]
+fn x1_017_swaps_chr_halves_and_overlays_writes_only() {
+    let mut c = pages(82);
+    c.cpu_write(0x7efd, 17, 0);
+    c.cpu_write(0x7efc, 21, 1);
+    assert_eq!(c.cpu_read(0x7efd), 17);
+    assert_eq!(c.cpu_read(0x7efc), 0);
+    assert_eq!(c.cpu_read(0xc000), 5);
+    c.cpu_write(0x7ef0, 13, 2);
+    c.cpu_write(0x7ef2, 3, 3);
+    c.cpu_write(0x7ef6, 2, 4);
+    assert_eq!(c.ppu_read_bg(0x1400, false), 13);
+    assert_eq!(c.ppu_read(0), 3);
+    assert_eq!(c.mirroring(), Mirroring::Horizontal);
+}
+
+#[test]
+fn txsrom_selects_each_vram_page_from_chr_bit_seven() {
+    let mut c = pages(118);
+    c.cpu_write(0x8000, 1, 0);
+    c.cpu_write(0x8001, 0x86, 1);
+    c.cpu_write(0xa000, 0, 2);
+    assert_eq!(c.nt_base, [0, 0, 1024, 1024]);
+    assert_eq!(c.ppu_read(0x800), 6);
+    c.cpu_write(0x8000, 0x83, 3);
+    c.cpu_write(0x8001, 0x89, 4);
+    assert_eq!(c.nt_base, [0, 1024, 0, 0]);
+    let mut ram = [0; 2048];
+    c.nametable_write(0x2402, 13, &mut ram);
+    assert_eq!(ram[1026], 13);
+    assert_eq!(c.nametable_read(0x2002, &ram), 0);
+    c.cpu_write(0xe001, 0, 5);
+    c.scanline_hook();
+    assert!(c.irq_level());
+    c.reset();
+    assert_eq!(c.nt_base, [0; 4]);
+}
+
+#[test]
+fn mmc1a_ignores_work_ram_disable_while_banking() {
+    let mut c = pages(155);
+    for i in 0..5 {
+        c.cpu_write(0xe000, (0x13 >> i) & 1, i + 3);
+    }
+    c.cpu_write(0x6000, 7, 10);
+    assert_eq!(c.cpu_read(0x6000), 7);
+    assert_eq!(c.cpu_read(0x8000), 6);
+}
+
+#[test]
+fn namco_high_chr_pages_and_command_mirroring() {
+    for mapper in [88, 154] {
+        let mut c = pages(mapper);
+        assert_eq!(c.ppu_read(0x1000), 64);
+        c.cpu_write(0xfffe, 0x42, 0);
+        c.cpu_write(0xffff, 9, 1);
+        assert_eq!(c.ppu_read(0x1000), 73);
+        assert_eq!(c.mirroring() == Mirroring::SingleScreen1, mapper == 154);
+        c.cpu_write(0x8000, 0, 2);
+        c.cpu_write(0x8001, 5, 3);
+        assert_eq!(c.ppu_read(0), 4);
+    }
+}
+
+#[test]
+fn mapper76_uses_four_double_pages_from_upper_mmc3_slots() {
+    let mut c = pages(76);
+    assert_eq!(c.ppu_read(0), 8);
+    c.cpu_write(0x8000, 5, 0);
+    c.cpu_write(0x8001, 8, 1);
+    assert_eq!(c.ppu_read(0x1c00), 17);
+    c.cpu_write(0x8000, 0x80, 2);
+    c.cpu_write(0x8001, 6, 3);
+    assert_eq!(c.ppu_read(0x800), 14);
+    assert!(!c.cpu_mapped(0x6000));
+}
+
+#[test]
+fn mapper34_nina_and_bnrom_bank_windows() {
+    let mut c = pages(34);
+    c.cpu_write(0x7ffc, 42, 0);
+    c.cpu_write(0x7ffd, 2, 1);
+    c.cpu_write(0x7fff, 5, 2);
+    assert_eq!(c.cpu_read(0x7ffc), 42);
+    assert!(!c.cpu_mapped(0x7ffd));
+    assert_eq!(c.cpu_read(0x8000), 8);
+    assert_eq!(c.ppu_read(0x1000), 20);
+    c.cpu_write(0xffff, 3, 3);
+    assert_eq!(c.cpu_read(0x8000), 12);
+}
+
+fn variant(mapper: u8, submapper: u8) -> Rom {
+    let mut image = vec![0; 16 + 0x20000 + 0x10000];
+    image[..9].copy_from_slice(&[
+        b'N',
+        b'E',
+        b'S',
+        26,
+        8,
+        8,
+        mapper << 4,
+        (mapper & 0xf0) | 8,
+        submapper << 4,
+    ]);
+    parse(&image).unwrap()
+}
+
+#[test]
+fn vrc2_address_lines_and_microwire_latch() {
+    for (mapper, sub, high, odd) in [(22, 0, 2, 1), (23, 3, 1, 2), (25, 3, 2, 1)] {
+        let mut rom = variant(mapper, sub);
+        rom.chr
+            .chunks_mut(1024)
+            .enumerate()
+            .for_each(|(n, bytes)| bytes.fill(n as u8));
+        let mut c = Cartridge::new(&rom).unwrap();
+        c.cpu_write(0x6fff, 0xa5, 0);
+        assert_eq!(c.cpu_read(0x6000), 0xa5);
+        assert!(!c.cpu_mapped(0x7000));
+        c.cpu_write(0xb000 | odd, 6, 1);
+        c.cpu_write(0xb000 | odd | high, 2, 2);
+        assert_eq!(c.ppu_read(0x400), if mapper == 22 { 19 } else { 38 });
+        c.cpu_write(0x9003, 3, 3);
+        assert_eq!(c.mirroring(), Mirroring::Horizontal);
+    }
+}
+
+#[test]
+fn vrc2_ram_replaces_pins_but_vrc4_boards_stay_rejected() {
+    for mapper in [23, 25] {
+        for sub in [0, 1, 2] {
+            assert!(matches!(
+                Cartridge::new(&variant(mapper, sub)),
+                Err(crate::rom::RomError::UnsupportedMapper(_))
+            ));
+        }
+        let mut rom = variant(mapper, 3);
+        rom.prg_ram_save = 8192;
+        rom.battery = true;
+        let mut c = Cartridge::new(&rom).unwrap();
+        c.cpu_write(0x7fff, 42, 0);
+        assert_eq!(c.save_ram()[8191], 42);
+    }
+}
+
+#[test]
+fn tqrom_interleaves_read_only_rom_and_stateful_pattern_ram() {
+    let mut rom = variant(119, 0);
+    rom.chr.fill(77);
+    let mut c = Cartridge::new(&rom).unwrap();
+    assert!(!c.cpu_mapped(0x6000));
+    c.cpu_write(0x8000, 2, 0);
+    c.cpu_write(0x8001, 0x49, 1);
+    c.ppu_write(0x1000, 19);
+    c.ppu_write(0, 9);
+    assert_eq!(c.ppu_read(0), 77);
+    assert_eq!(c.ppu_read_sprite(0x1000), 19);
+    let state = c.record();
+    c.ppu_write(0x1000, 99);
+    c.get(&mut Reader::new(&state)).unwrap();
+    c.cpu_write(0x8000, 0, 2);
+    c.cpu_write(0x8001, 0x40, 3);
+    assert_eq!(c.ppu_read_bg(0x400, false), 19);
+    c.reset();
+    assert_eq!(c.ppu_read(0x400), 77);
+    rom.chr.clear();
+    assert!(matches!(
+        Cartridge::new(&rom),
+        Err(crate::rom::RomError::BadChrSize)
+    ));
+}
+
+#[test]
+fn battery_windows_follow_the_board_not_the_header_size() {
+    for (mapper, size) in [(80, 256), (82, 8192), (118, 8192), (155, 8192)] {
+        let mut rom = variant(mapper, 0);
+        rom.battery = true;
+        rom.prg_ram_save = 128;
+        let mut c = Cartridge::new(&rom).unwrap();
+        assert_eq!(c.save_ram().len(), size);
+        if mapper == 80 {
+            c.cpu_write(0x7ef8, 0xa3, 0);
+        }
+        c.cpu_write(0x7fff, 25, 1);
+        assert_eq!(c.save_ram()[size - 1], 25);
+    }
+}
+
+#[test]
+fn oversized_vrc2_images_do_not_silently_alias_banks() {
+    let mut rom = variant(23, 3);
+    rom.chr.resize(512 * 1024, 0);
+    assert!(matches!(
+        Cartridge::new(&rom),
+        Err(crate::rom::RomError::BadChrSize)
+    ));
+    rom.chr.truncate(64 * 1024);
+    rom.prg.resize(1024 * 1024, 0);
+    assert!(matches!(
+        Cartridge::new(&rom),
+        Err(crate::rom::RomError::BadPrgSize)
+    ));
+}
+
+#[test]
+fn txsrom_uses_upper_chr_slots_for_the_3000_mirror() {
+    let mut c = pages(118);
+    c.cpu_write(0x8000, 2, 0);
+    c.cpu_write(0x8001, 0x80, 1);
+    let mut ram = [0; 2048];
+    c.nametable_write(0x3000, 42, &mut ram);
+    assert_eq!(c.nametable_read(0x2000, &ram), 0);
+    assert_eq!(c.nametable_read(0x3000, &ram), 42);
+}
+
+#[test]
+fn vrc2a_shifts_the_full_high_register_like_the_reference() {
+    let mut rom = variant(22, 0);
+    rom.chr.resize(256 * 1024, 0);
+    rom.chr[128 * 1024] = 67;
+    let mut c = Cartridge::new(&rom).unwrap();
+    c.cpu_write(0xb002, 0x10, 0);
+    assert_eq!(c.ppu_read(0), 67);
+}

@@ -1,5 +1,8 @@
 //! Direct-bank boards. Behavioral reference: FCEUmm fb919fb, boards/
 //! 32.c, 33.c, vrc1.c, 206_486.c and n106.c (mapper 210 only).
+//! Also 34.c, 80.c, 82_552.c and 88.c (CaH4e3, Xodnizel, GPL-2.0-or-later).
+//! VRC2: 21_22_23_25.c, asic_vrc2and4.c and cartram.c (NewRisingSun,
+//! GPL-2.0-or-later). No VRC4 swap or IRQ registers.
 //! Keep raw register values: writes to a mode register can reinterpret them.
 
 use crate::rom::Mirroring;
@@ -31,7 +34,10 @@ impl Banks {
     pub(super) fn power(mapper: u16) -> Self {
         let mut banks = Self::default();
         match mapper {
+            22 => banks.chr = [0, 0, 1, 1, 2, 2, 3, 3],
+            23 | 25 => banks.chr = [0, 1, 2, 3, 4, 5, 6, 7],
             33 | 48 => banks.mode = 0x40, // horizontal until programmed
+            34 => banks.chr[1] = 1,
             206 => banks.prg[1] = 1,
             210 => banks.mode = 4, // header mirroring until the first $E000 write
             _ => {}
@@ -41,8 +47,11 @@ impl Banks {
 
     pub(super) fn mirroring(&self, mapper: u16, header: Mirroring) -> Mirroring {
         let horizontal = match mapper {
-            32 | 75 => self.mode & 1 != 0,
+            22 | 23 | 25 | 32 | 75 => self.mode & 1 != 0,
             33 | 48 => self.mode & 0x40 != 0,
+            80 | 82 => self.mode & 1 == 0,
+            154 if self.mode & 0x40 != 0 => return Mirroring::SingleScreen1,
+            154 => return Mirroring::SingleScreen0,
             210 => {
                 return match self.mode {
                     0 | 3 => Mirroring::SingleScreen0,
@@ -65,18 +74,28 @@ impl Banks {
         if mapper == 32 && self.mode & 2 != 0 && matches!(slot, 0 | 2) {
             slot ^= 2;
         }
+        if mapper == 34 {
+            return usize::from(self.prg[0]) * 4 + slot;
+        }
         let last = len / 8192 - 1;
         match slot {
             3 => last,
-            2 if !matches!(mapper, 75 | 210) => last - 1,
+            2 if !matches!(mapper, 75 | 80 | 82 | 210) => last - 1,
             _ => usize::from(self.prg[slot]),
         }
     }
 
     pub(super) fn chr_bank(&self, mapper: u16, addr: u16) -> (usize, usize) {
-        let page = usize::from(addr >> 10 & 7);
+        let mut page = usize::from(addr >> 10 & 7);
+        if mapper == 82 && self.mode & 2 != 0 {
+            page ^= 4;
+        }
         match mapper {
-            33 | 48 | 206 if page < 4 => (usize::from(self.chr[page / 2]), 2048),
+            34 => (usize::from(self.chr[page / 4]), 4096),
+            33 | 48 | 80 | 82 | 88 | 154 | 206 if page < 4 => {
+                (usize::from(self.chr[page / 2]), 2048)
+            }
+            88 | 154 => (usize::from(self.chr[page] | 0x40), 1024),
             75 => {
                 let half = page / 4;
                 let high = (self.mode >> (half + 1)) & 1;
@@ -89,6 +108,7 @@ impl Banks {
     pub(super) fn write(&mut self, mapper: u16, addr: u16, value: u8) {
         let region = addr >> 12;
         match mapper {
+            22 | 23 | 25 => self.write_vrc2(mapper, addr, value),
             32 | 75 => match region {
                 8 | 10 => self.prg[usize::from((region - 8) / 2)] = value,
                 12 if mapper == 75 => self.prg[2] = value,
@@ -98,7 +118,19 @@ impl Banks {
                 _ => {}
             },
             33 | 48 => self.write_taito(mapper, addr, value),
+            34 => match addr {
+                0x7ffe | 0x7fff => self.chr[usize::from(addr & 1)] = value,
+                _ => self.prg[0] = value,
+            },
+            80 | 82 => self.write_x1(mapper, addr, value),
+            // In fb919fb 88.c only command writes latch the mirroring bit.
+            88 | 154 if addr & 1 == 0 => self.mode = value,
             206 if addr & 1 == 0 => self.mode = value & 7,
+            88 | 154 => match usize::from(self.mode & 7) {
+                i @ 0..=1 => self.chr[i] = value >> 1,
+                i @ 2..=5 => self.chr[i + 2] = value,
+                i => self.prg[i - 6] = value,
+            },
             206 => match usize::from(self.mode & 7) {
                 i @ 0..=1 => self.chr[i] = (value & 63) >> 1,
                 i @ 2..=5 => self.chr[i + 2] = value & 63,
@@ -114,6 +146,41 @@ impl Banks {
                 }
                 _ => {}
             },
+            _ => {}
+        }
+    }
+
+    fn write_vrc2(&mut self, mapper: u16, addr: u16, value: u8) {
+        let region = usize::from(addr >> 12);
+        match region {
+            8 | 10 => self.prg[(region - 8) / 2] = value & 63,
+            9 => self.mode = value,
+            11..=14 => {
+                let (high, odd) = if mapper == 23 { (1, 2) } else { (2, 1) };
+                let slot = (region - 11) * 2 + usize::from(addr & odd != 0);
+                // VRC2a leaves the low CHR address line disconnected.
+                let shift = u8::from(mapper == 22);
+                let bank = &mut self.chr[slot];
+                if addr & high == 0 {
+                    *bank = (*bank & !(15 >> shift)) | ((value & 15) >> shift);
+                } else {
+                    *bank = (*bank & (15 >> shift)) | (value << (4 - shift));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_x1(&mut self, mapper: u16, addr: u16, value: u8) {
+        match addr {
+            0x7ef0 | 0x7ef1 => {
+                let mask = if mapper == 80 { 0x3f } else { 0x7f };
+                self.chr[usize::from(addr & 1)] = value >> 1 & mask;
+            }
+            0x7ef2..=0x7ef5 => self.chr[usize::from(addr - 0x7ef2) + 4] = value,
+            0x7ef6 => self.mode = value,
+            0x7efa..=0x7eff if mapper == 80 => self.prg[usize::from(addr - 0x7efa) / 2] = value,
+            0x7efa..=0x7efc => self.prg[usize::from(addr - 0x7efa)] = value >> 2,
             _ => {}
         }
     }

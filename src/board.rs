@@ -22,11 +22,16 @@
 //!
 //! Additional latch wiring follows FCEUmm fb919fb boards/datalatch.c;
 //! direct-register boards are described in `discrete`.
+//! FCEUmm fb919fb boards/mmc1.c and mmc3.c (BERO, Xodnizel, GPL-2.0-or-later):
+//! MMC1A (155) leaves RAM enabled. Mapper 76 doubles the upper four MMC3
+//! CHR slots into 2 KiB pages; TxSROM (118) routes CHR bit 7 to CIRAM A10;
+//! TQROM (119) uses bit 6 to mix CHR ROM and RAM on the same line.
 //!
 //! The header's battery flag selects the save window of work RAM
-//! ([`Cartridge::save_ram`]): all of it on NROM, UxROM, CNROM, MMC3, Namco 210 and
-//! plain-iNES MMC1; the declared save size (8-32 KiB) at the end of MMC1's
-//! work RAM; and on MMC5 the declared size clamped to the allocation, or its
+//! ([`Cartridge::save_ram`]): all of it on NROM, UxROM, CNROM, MMC3, Namco 210,
+//! X1-005/017, TxSROM, MMC1A and plain-iNES MMC1/VRC2; on NES 2.0 VRC2
+//! the declared save size at the start of RAM; on NES 2.0 MMC1 the declared
+//! save size (8-32 KiB) at the end of RAM; on MMC5 the declared size or its
 //! first 8 KiB of a 16 KiB window or 32 KiB of a larger one.
 //!
 //! MMC1 (mapper 1) shifts one bit per write to `$8000-$FFFF` into a register
@@ -77,7 +82,8 @@ use mmc5::Mmc5;
 pub(crate) use mmc5::Mmc5Slot;
 
 pub(crate) const SUPPORTED_MAPPERS: &[u16] = &[
-    0, 1, 2, 3, 4, 5, 7, 13, 32, 33, 48, 66, 70, 75, 78, 87, 89, 93, 140, 152, 180, 184, 206, 210,
+    0, 1, 2, 3, 4, 5, 7, 13, 22, 23, 25, 32, 33, 34, 48, 66, 70, 75, 76, 78, 80, 82, 87, 88, 89,
+    93, 118, 119, 140, 152, 154, 155, 180, 184, 206, 210,
 ];
 
 /// Work RAM a NES 2.0 header declares for MMC1 and MMC5: the work and save
@@ -117,8 +123,9 @@ fn save_window(rom: &Rom, prg_ram: usize) -> (usize, usize) {
                 prg_ram.min(32 * 1024)
             },
         ),
-        // NROM, UxROM, CNROM, MMC3 and Namco 210 save all of their work RAM.
-        0 | 2..=4 | 210 => (0, prg_ram),
+        22 | 23 | 25 if rom.nes2 => (0, rom.prg_ram_save),
+        // These boards save their entire work RAM, including X1-005’s 256 bytes.
+        0 | 2..=4 | 22 | 23 | 25 | 80 | 82 | 118 | 155 | 210 => (0, prg_ram),
         // MMC1 on plain iNES has nothing declared to keep apart.
         1 => (0, prg_ram),
         _ => (0, 0),
@@ -141,7 +148,8 @@ pub struct Cartridge {
     /// Start and length of the battery-backed window of `prg_ram`.
     save_offset: usize,
     save_len: usize,
-    chr_ram: Vec<u8>,
+    // CHR ROM followed by writable pages. TQROM uses both in one row.
+    chr_rom_len: usize,
     mapper: u16,
     /// NES 2.0 submapper (zero for plain iNES).
     submapper: u8,
@@ -149,11 +157,11 @@ pub struct Cartridge {
     header_mirroring: Mirroring,
     /// Direct register banks, saved only for boards that use them.
     banks: discrete::Banks,
-    /// Last write to a single-latch board.
+    /// Bank latch, X1-005 RAM key or VRC2 pin state.
     latch: usize,
-    /// MMC1 registers; only read for mapper 1.
+    /// MMC1 registers; shared by mappers 1 and 155.
     mmc1: Mmc1,
-    /// MMC3 registers; only read for mapper 4.
+    /// MMC3 registers; shared by mappers 4, 76, 118 and 119.
     mmc3: Mmc3,
     /// MMC5 registers; only read for mapper 5.
     mmc5: Mmc5,
@@ -169,7 +177,7 @@ pub struct Cartridge {
 impl crate::snapshot::Pack for Cartridge {
     fn size(&self) -> usize {
         self.prg_ram.size()
-            + self.chr_ram.size()
+            + (self.chr.len() - self.chr_rom_len)
             + self.latch.size()
             + if self.has_banks() {
                 self.banks.size()
@@ -184,7 +192,7 @@ impl crate::snapshot::Pack for Cartridge {
 
     fn put(&self, w: &mut crate::snapshot::Writer) -> crate::snapshot::Result<()> {
         self.prg_ram.put(w)?;
-        self.chr_ram.put(w)?;
+        w.bytes(&self.chr[self.chr_rom_len..])?;
         self.latch.put(w)?;
         if self.has_banks() {
             self.banks.put(w)?;
@@ -197,7 +205,7 @@ impl crate::snapshot::Pack for Cartridge {
 
     fn get(&mut self, r: &mut crate::snapshot::Reader) -> crate::snapshot::Result<()> {
         self.prg_ram.get(r)?;
-        self.chr_ram.get(r)?;
+        r.bytes_into(&mut self.chr[self.chr_rom_len..])?;
         self.latch.get(r)?;
         if self.has_banks() {
             self.banks.get(r)?;
@@ -226,7 +234,10 @@ impl crate::snapshot::Pack for Cartridge {
 
 impl Cartridge {
     fn has_banks(&self) -> bool {
-        matches!(self.mapper, 32 | 33 | 48 | 75 | 206 | 210)
+        matches!(
+            self.mapper,
+            22 | 23 | 25 | 32 | 33 | 34 | 48 | 75 | 80 | 82 | 88 | 154 | 206 | 210
+        )
     }
 
     /// Build the mapper state for a parsed ROM, rejecting unsupported boards.
@@ -238,7 +249,11 @@ impl Cartridge {
     /// for CHR ROM that is not a multiple of 8 KiB. The same size errors
     /// reject hand-built RAM declarations wider than the header can encode.
     pub fn new(rom: &Rom) -> Result<Self, crate::rom::RomError> {
-        if !SUPPORTED_MAPPERS.contains(&rom.mapper) {
+        // Mapper 23/25 submapper 3 identifies VRC2. The other encodings
+        // require VRC4's cycle IRQ and different register decoding.
+        if !SUPPORTED_MAPPERS.contains(&rom.mapper)
+            || (matches!(rom.mapper, 23 | 25) && rom.submapper != 3)
+        {
             return Err(crate::rom::RomError::UnsupportedMapper(rom.mapper));
         }
         let minimum = if rom.mapper == 0 { 0x2000 } else { 0x4000 };
@@ -254,16 +269,38 @@ impl Cartridge {
         if rom.chr_ram > crate::rom::MAX_RAM {
             return Err(crate::rom::RomError::BadChrSize);
         }
+        if matches!(rom.mapper, 22 | 23 | 25) {
+            if rom.prg.len() > 512 * 1024 {
+                return Err(crate::rom::RomError::BadPrgSize);
+            }
+            if rom.chr.len().max(rom.chr_ram) > 256 * 1024 {
+                return Err(crate::rom::RomError::BadChrSize);
+            }
+        }
+        if rom.mapper == 119 && rom.chr.len() != 64 * 1024 {
+            return Err(crate::rom::RomError::BadChrSize);
+        }
         let prg_ram = match rom.mapper {
+            22 | 23 | 25 if rom.nes2 => {
+                let size = rom.prg_ram + rom.prg_ram_save;
+                if size > 8192 || (size != 0 && !size.is_power_of_two()) {
+                    return Err(crate::rom::RomError::BadPrgSize);
+                }
+                size
+            }
             // MMC1 takes the header's word in NES 2.0 (8-32 KiB); 8 KiB otherwise.
             1 if rom.nes2 => nes2_wram(rom, 32),
             // MMC5 carries 64 KiB, or what a NES 2.0 header declares (8-64 KiB).
             5 if rom.nes2 => nes2_wram(rom, 64),
             5 => 64 * 1024,
-            0..=4 | 32 | 210 => 8 * 1024,
+            0..=4 | 22 | 23 | 25 | 32 | 34 | 82 | 118 | 155 | 210 => 8 * 1024,
+            80 => 256,
             _ => 0,
         };
-        let chr_ram = if rom.chr.is_empty() {
+        let mut chr = rom.chr.clone();
+        if rom.mapper == 119 {
+            chr.resize(chr.len() + 8192, 0);
+        } else if rom.chr.is_empty() {
             // Like the reference: 8 KiB unless an NES 2.0 header says otherwise,
             // and 64 KiB when such a header declares no CHR RAM size at all. A
             // declared size below one bank still gets a whole bank.
@@ -274,10 +311,8 @@ impl Cartridge {
                 (false, _) => 8 * 1024,
             };
             // The reference fills CHR RAM like system RAM, with `$FF`.
-            vec![0xff; size]
-        } else {
-            Vec::new()
-        };
+            chr.resize(size, 0xff);
+        }
         let (save_offset, save_len) = save_window(rom, prg_ram);
         let mut cart = Self {
             rows: crate::ppu::Rows::new(),
@@ -286,18 +321,22 @@ impl Cartridge {
             sprite_base: [0; 8],
             nt_base: [0; 4],
             prg: rom.prg.clone(),
-            chr: rom.chr.clone(),
+            chr,
             prg_ram: vec![0u8; prg_ram],
             save_offset,
             save_len,
-            chr_ram,
+            chr_rom_len: rom.chr.len(),
             mapper: rom.mapper,
             submapper: rom.submapper,
             header_mirroring: rom.mirroring,
             banks: discrete::Banks::power(rom.mapper),
             latch: if rom.mapper == 87 { 0xff } else { 0 },
             mmc1: Mmc1::power(),
-            mmc3: Mmc3::power(rom.mirroring),
+            mmc3: Mmc3::power(if matches!(rom.mapper, 76 | 119) {
+                Mirroring::Vertical
+            } else {
+                rom.mirroring
+            }),
             mmc5: Mmc5::power(rom.prg.len(), prg_ram >> 13),
             ex_ram: [0; 1024],
             bus_conflicts: matches!(rom.mapper, 2 | 3) && rom.nes2 && rom.submapper == 2,
@@ -327,7 +366,7 @@ impl Cartridge {
     /// does so on a reset pulse); every other board, MMC5 included, only
     /// re-latches on a power cycle, so its state persists across reset.
     pub fn reset(&mut self) {
-        if self.mapper == 4 {
+        if matches!(self.mapper, 4 | 76 | 118 | 119) {
             self.mmc3.reset();
             self.sync_banks();
         }
@@ -338,19 +377,24 @@ impl Cartridge {
     /// it, so the tiles already reached keep the old mapping.
     pub fn write_catches_up(&self, addr: u16, value: u8, ts: u64) -> bool {
         match self.mapper {
-            1 => addr >= 0x8000 && self.mmc1.syncs(value, ts),
+            1 | 155 => addr >= 0x8000 && self.mmc1.syncs(value, ts),
             2 | 3 | 13 | 66 | 70 | 78 | 89 | 93 | 152 | 180 => addr >= 0x8000,
             87 => addr >= 0x6000,
             140 | 184 => (0x6000..0x8000).contains(&addr),
+            22 | 23 | 25 => (0x8000..0xf000).contains(&addr),
             32 => (0x8000..0xc000).contains(&addr),
             33 | 48 => {
                 matches!(addr >> 12, 8 | 10) || (self.mapper == 48 && addr & 0xf003 == 0xe000)
             }
             75 => matches!(addr >> 12, 8..=10 | 12 | 14 | 15),
-            206 => addr >= 0x8000 && addr & 1 != 0,
+            34 => addr >= 0x7ffd,
+            80 => matches!(addr, 0x7ef0..=0x7ef6 | 0x7efa..=0x7eff),
+            82 => (0x7ef0..=0x7efc).contains(&addr),
+            88 | 206 => addr >= 0x8000 && addr & 1 != 0,
+            154 => addr >= 0x8000,
             210 => matches!(addr, 0x8000..=0xbfff | 0xe000..=0xf7ff),
             // MMC3 only re-syncs the PRG or CHR layout when the mode bits change.
-            4 => self.mmc3.syncs(addr, value),
+            4 | 76 | 118 | 119 => self.mmc3.syncs(addr, value),
             // MMC5 re-maps CHR through the reference's line-aware helpers, so
             // only CHR register writes catch the line up.
             5 => matches!(addr, 0x5101 | 0x5120..=0x512b),
@@ -377,7 +421,7 @@ impl Cartridge {
     /// MMC3 and Taito TC0690 clock their counters at the reference's hblank hook.
     pub(crate) fn scanline_hook(&mut self) {
         match self.mapper {
-            4 => self.mmc3.clock(),
+            4 | 76 | 118 | 119 => self.mmc3.clock(),
             48 => self.banks.clock(),
             _ => {}
         }
@@ -386,7 +430,7 @@ impl Cartridge {
     /// Whether the cartridge holds the CPU's IRQ line low.
     pub(crate) fn irq_level(&self) -> bool {
         match self.mapper {
-            4 => self.mmc3.irq,
+            4 | 76 | 118 | 119 => self.mmc3.irq,
             48 => self.banks.irq,
             5 => self.mmc5.irq_line,
             _ => false,
@@ -415,6 +459,15 @@ impl Cartridge {
         if addr >= 0x8000 {
             return true;
         }
+        if self.vrc2_pins() {
+            return (0x6000..0x7000).contains(&addr);
+        }
+        if self.mapper == 80 {
+            return addr >= 0x7f00;
+        }
+        if self.mapper == 34 && addr >= 0x7ffd {
+            return false;
+        }
         (0x6000..0x8000).contains(&addr)
             && !self.prg_ram.is_empty()
             && (self.mapper != 1 || self.mmc1.ram_enabled())
@@ -425,7 +478,8 @@ impl Cartridge {
         self.mapper
     }
 
-    /// Current nametable mirroring (mappers may change it at runtime).
+    /// Current conventional mirroring. For per-page layouts (TxSROM and
+    /// MMC5), this returns the header value; use `nametable_read` instead.
     pub fn mirroring(&self) -> Mirroring {
         match self.mapper {
             7 if self.latch & 0x10 != 0 => Mirroring::SingleScreen1,
@@ -433,8 +487,8 @@ impl Cartridge {
             152 if self.latch & 0x80 != 0 => Mirroring::SingleScreen1,
             7 | 78 | 89 | 152 => Mirroring::SingleScreen0,
             _ if self.has_banks() => self.banks.mirroring(self.mapper, self.header_mirroring),
-            1 if self.submapper != 7 => self.mmc1.mirroring(),
-            4 => self.mmc3.mirroring(),
+            1 | 155 if self.submapper != 7 => self.mmc1.mirroring(),
+            4 | 76 | 119 => self.mmc3.mirroring(),
             _ => self.header_mirroring,
         }
     }
@@ -444,15 +498,38 @@ impl Cartridge {
         !self.prg_ram.is_empty()
     }
 
+    fn vrc2_pins(&self) -> bool {
+        self.prg_ram.is_empty() && matches!(self.mapper, 22 | 23 | 25)
+    }
+
+    fn ram_index(&self, addr: u16) -> usize {
+        let bank = self.mmc1.wram_bank(self.prg_ram.len());
+        let mask = self.prg_ram.len().wrapping_sub(1).min(0x1fff);
+        bank * 0x2000 + (addr as usize & mask)
+    }
+
     /// Read a byte from the PRG RAM window, if present.
     pub fn prg_ram_read(&self, addr: u16) -> u8 {
-        let index = self.mmc1.wram_bank(self.prg_ram.len()) * 0x2000 + (addr as usize & 0x1fff);
+        if self.vrc2_pins() {
+            return self.latch as u8;
+        }
+        if self.mapper == 80 && self.latch != 0xa3 {
+            return 0xff;
+        }
+        let index = self.ram_index(addr);
         self.prg_ram.get(index).copied().unwrap_or(0)
     }
 
     /// Write a byte to the PRG RAM window, if present.
     pub fn prg_ram_write(&mut self, addr: u16, value: u8) {
-        let index = self.mmc1.wram_bank(self.prg_ram.len()) * 0x2000 + (addr as usize & 0x1fff);
+        if self.vrc2_pins() {
+            self.latch = usize::from(value);
+            return;
+        }
+        if self.mapper == 80 && self.latch != 0xa3 {
+            return;
+        }
+        let index = self.ram_index(addr);
         if let Some(slot) = self.prg_ram.get_mut(index) {
             *slot = value;
         }
@@ -460,11 +537,16 @@ impl Cartridge {
 
     /// Read a nametable byte at PPU `addr` (`$2000-$3EFF`): MMC5 picks per
     /// slot between either kilobyte of VRAM, its external RAM and the fill
-    /// page; every other board follows the header's mirroring.
+    /// page; other boards use their current nametable pages.
     #[inline]
     pub fn nametable_read(&self, addr: u16, vram: &[u8]) -> u8 {
         if self.mapper == 5 {
             return self.mmc5_nametable_read(addr, vram);
+        }
+        // Rendering always uses $2xxx, but PPUDATA can drive A12 high.
+        // FCEUmm fb919fb ppu.c and mmc3.c pass all 13 low bits to TKSPPU.
+        if addr >= 0x3000 && self.mapper == 118 {
+            return vram[self.nametable_offset(addr, vram.len())];
         }
         let base = self.nt_base[(addr as usize >> 10) & 3];
         vram[base | (addr as usize & 0x3ff)]
@@ -480,13 +562,9 @@ impl Cartridge {
         vram[off & 0x7ff] = value;
     }
 
-    /// The CHR image: ROM, or RAM when there is none.
+    /// Contiguous pattern pages shared by all fetch paths.
     pub(crate) fn chr_image(&self) -> &[u8] {
-        if self.chr.is_empty() {
-            &self.chr_ram
-        } else {
-            &self.chr
-        }
+        &self.chr
     }
 
     /// Read from the CPU bus at `$6000-$FFFF`. Bank numbers wrap to the image
@@ -564,6 +642,16 @@ impl Cartridge {
         }
         self.chr_base = std::array::from_fn(|i| {
             let addr = i as u16 * 0x400;
+            if self.mapper == 119 {
+                // TQROM: bit 6 selects 8 KiB of RAM instead of the 64 KiB ROM.
+                let bank = usize::from(self.mmc3.chr_bank(addr));
+                let page = if bank & 64 != 0 {
+                    64 + (bank & 7)
+                } else {
+                    bank & 63
+                };
+                return page * 1024;
+            }
             let (bank, size) = self.chr_bank(addr);
             chr_offset(bank, size, addr, len)
         });
@@ -572,8 +660,10 @@ impl Cartridge {
     fn prg_offset(&self, addr: u16) -> usize {
         let half = (addr & 0x3fff) as usize;
         (match self.mapper {
-            1 => self.mmc1.prg_bank(addr, self.prg.len()) * 0x4000 + half,
-            4 => self.mmc3.prg_bank(addr, self.prg.len()) * 0x2000 + (addr & 0x1fff) as usize,
+            1 | 155 => self.mmc1.prg_bank(addr, self.prg.len()) * 0x4000 + half,
+            4 | 76 | 118 | 119 => {
+                self.mmc3.prg_bank(addr, self.prg.len()) * 0x2000 + (addr & 0x1fff) as usize
+            }
             2 if addr < 0xc000 => self.latch.wrapping_mul(0x4000) + half,
             70 | 93 if addr < 0xc000 => (self.latch >> 4) * 0x4000 + half,
             78 if addr < 0xc000 => (self.latch & 7) * 0x4000 + half,
@@ -604,14 +694,21 @@ impl Cartridge {
             }
             return;
         }
-        if (0x6000..0x8000).contains(&addr) && self.cpu_mapped(addr) {
+        if self.mapper == 80 && addr == 0x7ef8 {
+            self.latch = usize::from(value);
+            return;
+        }
+        // X1-017 overlays its write registers on otherwise readable RAM.
+        let remap = self.write_catches_up(addr, value, ts);
+        if (0x6000..0x8000).contains(&addr) && !remap && self.cpu_mapped(addr) {
             self.prg_ram_write(addr, value);
         }
-        let remap = self.write_catches_up(addr, value, ts);
         match self.mapper {
-            1 if addr >= 0x8000 => self.mmc1.write(addr, value, ts),
-            4 if addr >= 0x8000 => self.mmc3.write(addr, value),
-            _ if self.has_banks() && addr >= 0x8000 => self.banks.write(self.mapper, addr, value),
+            1 | 155 if addr >= 0x8000 => self.mmc1.write(addr, value, ts),
+            4 | 76 | 118 | 119 if addr >= 0x8000 => self.mmc3.write(addr, value),
+            _ if self.has_banks() && (addr >= 0x8000 || remap) => {
+                self.banks.write(self.mapper, addr, value)
+            }
             _ if remap => self.latch = self.latched(addr, value),
             _ => {}
         }
@@ -634,9 +731,14 @@ impl Cartridge {
     /// MMC5 uses its background set here (with 8x16 sprites).
     fn chr_bank(&self, addr: u16) -> (usize, usize) {
         match self.mapper {
-            4 => (self.mmc3.chr_bank(addr, self.chr_image().len()), 0x400),
+            4 => (usize::from(self.mmc3.chr_bank(addr)), 0x400),
+            76 => (
+                usize::from(self.mmc3.chr_bank(0x1000 | (addr >> 1 & 0xc00))),
+                0x800,
+            ),
+            118 => (usize::from(self.mmc3.chr_bank(addr) & 0x7f), 0x400),
             5 => self.mmc5_chr_b(addr),
-            1 => self.mmc1.chr_bank(addr),
+            1 | 155 => self.mmc1.chr_bank(addr),
             3 => (self.latch, 0x2000),
             13 if addr < 0x1000 => (0, 0x1000),
             13 => (self.latch & 3, 0x1000),
@@ -651,17 +753,19 @@ impl Cartridge {
         }
     }
 
+    fn pattern_offset(&self, addr: u16) -> usize {
+        if self.mapper == 5 {
+            let (bank, size) = self.mmc5_chr_cpu(addr);
+            return chr_offset(bank, size, addr, self.chr.len());
+        }
+        self.chr_base[usize::from(addr >> 10 & 7)] | usize::from(addr & 1023)
+    }
+
     /// Read from the PPU bus at `$0000-$1FFF` (pattern tables): the CHR ROM
     /// bank the mapper selected, otherwise the first bank or CHR RAM. Bank
     /// numbers mask to the image like the reference's.
     pub fn ppu_read(&self, addr: u16) -> u8 {
-        let (bank, size) = if self.mapper == 5 {
-            self.mmc5_chr_cpu(addr)
-        } else {
-            self.chr_bank(addr)
-        };
-        let image = self.chr_image();
-        image[chr_offset(bank, size, addr, image.len())]
+        self.chr[self.pattern_offset(addr)]
     }
 
     /// Read from the PPU bus at `$0000-$1FFF` for a sprite fetch: MMC5's
@@ -700,19 +804,10 @@ impl Cartridge {
 
     /// Write to the PPU bus at `$0000-$1FFF` (only CHR RAM accepts writes).
     pub fn ppu_write(&mut self, addr: u16, value: u8) {
-        if self.chr.is_empty() {
-            let (bank, size) = if self.mapper == 5 {
-                self.mmc5_chr_cpu(addr)
-            } else {
-                self.chr_bank(addr)
-            };
-            let index = chr_offset(bank, size, addr, self.chr_ram.len());
-            if let Some(slot) = self.chr_ram.get_mut(index)
-                && *slot != value
-            {
-                self.rows.invalidate();
-                *slot = value;
-            }
+        let index = self.pattern_offset(addr);
+        if index >= self.chr_rom_len && self.chr[index] != value {
+            self.rows.invalidate();
+            self.chr[index] = value;
         }
     }
 
@@ -721,6 +816,11 @@ impl Cartridge {
         let index = (addr as usize) & 0x0fff;
         let table = index / 0x400;
         let within = index & 0x3ff;
+        // TxSROM selects a page on each nametable fetch, not via $A000.
+        if self.mapper == 118 {
+            let page = self.mmc3.chr_bank(addr & 0x1fff) >> 7;
+            return (usize::from(page) << 10) | within;
+        }
         let bank = match self.mirroring() {
             Mirroring::Horizontal => match table {
                 0 | 1 => 0,

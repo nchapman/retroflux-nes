@@ -398,8 +398,8 @@ impl Ppu {
             return NMI_DOT;
         }
         let first = match cart.mapper() {
-            4 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
-            4 => self.vis_base() + IRQ_DOT,
+            4 | 76 | 118 | 119 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
+            4 | 76 | 118 | 119 => self.vis_base() + IRQ_DOT,
             5 => self.vis_base() + LINE_HOOK_DOT,
             _ => return end,
         };

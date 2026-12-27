@@ -76,10 +76,10 @@ impl Mmc3 {
     /// The 1 KiB CHR bank MMC3 shows at PPU `addr` (`$0000-$1FFF`): bank
     /// registers 0 and 1 each cover a 2 KiB pair, 2 to 5 single banks, and the
     /// bank select's CHR mode bit swaps the pairs with the four singles.
-    pub(super) fn chr_bank(&self, addr: u16, chr_len: usize) -> usize {
+    pub(super) fn chr_bank(&self, addr: u16) -> u8 {
         let regs = self.regs;
         let swap = usize::from(self.cmd & 0x80 != 0) << 12;
-        let bank = match (addr as usize ^ swap) & 0x1c00 {
+        match (addr as usize ^ swap) & 0x1c00 {
             0x0000 => regs[0] & !1,
             0x0400 => regs[0] | 1,
             0x0800 => regs[1] & !1,
@@ -88,8 +88,7 @@ impl Mmc3 {
             0x1400 => regs[3],
             0x1800 => regs[4],
             _ => regs[5],
-        };
-        usize::from(bank) & (chr_len >> 10).wrapping_sub(1) & 0xff
+        }
     }
 
     /// Take an MMC3 register write; the address parity selects the register.

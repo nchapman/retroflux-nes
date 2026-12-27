@@ -242,6 +242,21 @@ impl Mmc5 {
 }
 
 impl Cartridge {
+    pub(crate) fn extended_attributes(&self) -> bool {
+        self.mapper == 5 && self.mmc5.chr_mode & 3 == 1
+    }
+
+    /// In extended mode one ExRAM byte per tile replaces both the nametable
+    /// palette bits and the 4 KiB background bank. $5130 supplies its high bits.
+    /// See FCEUmm fb919fb, src/pputile.h (PPUT_MMC5CHR1).
+    pub(crate) fn extended_tile(&self, nt: u16, row: u16) -> (u8, u8, u8) {
+        let attr = self.ex_ram[usize::from(nt & 0x3ff)];
+        let bank = usize::from(attr & 63) | usize::from(self.mmc5.chr_high & 3) << 6;
+        let image = self.chr_image();
+        let offset = super::chr_offset(bank, 4096, row, image.len());
+        (attr >> 6, image[offset], image[offset | 8])
+    }
+
     // In v1 an open MMC5 slot omits its u64 offset. Power-on has the
     // maximum number of mapped slots ($6000 starts open only without RAM).
     pub(crate) fn snapshot_padding(&self) -> usize {

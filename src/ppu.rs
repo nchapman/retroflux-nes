@@ -747,6 +747,7 @@ impl Ppu {
         // if the CPU changed it or fine X since the last batch of fetches.
         let palettes = background_palettes(&self.pal);
         let mut left = tile_pixels(&palettes, latch, lo >> 8, hi >> 8);
+        let extended = cart.extended_attributes();
         let mut attr = 0;
         for x in firsttile..lasttile {
             let right = tile_pixels(&palettes, latch >> 2, lo, hi);
@@ -763,16 +764,20 @@ impl Ppu {
 
             let nt = addr & 0x0fff;
             let tile = cart.nametable_read(0x2000 | nt, &self.vram);
-            // Each attribute byte covers four adjacent tiles. Never reuse it
-            // across a CPU access, which can change RAM or mapper state.
-            if x == firsttile || nt & 3 == 0 {
-                let a = 0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7);
-                attr = cart.nametable_read(a, &self.vram) >> ((nt >> 4) & 4);
-            }
-            let cc = (attr >> (nt & 2)) & 3;
-            latch = (latch >> 2) | (cc << 2);
             let vadr = (u16::from(tile) << 4) | vofs;
-            let (a, b) = cart.background_planes(vadr, sprite16);
+            let (cc, a, b) = if extended {
+                cart.extended_tile(nt, vadr)
+            } else {
+                // A normal attribute byte covers four adjacent tiles. Never
+                // reuse it across a CPU access that can change RAM or banks.
+                if x == firsttile || nt & 3 == 0 {
+                    let a = 0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7);
+                    attr = cart.nametable_read(a, &self.vram) >> ((nt >> 4) & 4);
+                }
+                let (a, b) = cart.background_planes(vadr, sprite16);
+                ((attr >> (nt & 2)) & 3, a, b)
+            };
+            latch = (latch >> 2) | (cc << 2);
             lo = (lo << 8) | u32::from(a);
             hi = (hi << 8) | u32::from(b);
             if addr & 0x1f == 0x1f {
@@ -1329,6 +1334,33 @@ mod tests {
 
     fn row(ppu: &Ppu, y: usize) -> &[u32] {
         &ppu.frame[y * WIDTH..y * WIDTH + WIDTH]
+    }
+
+    #[test]
+    fn mmc5_extended_attributes_select_chr_and_palette_per_tile() {
+        let mut image = vec![0; 16 + 0x8000 + 0x80000];
+        image[..7].copy_from_slice(&[b'N', b'E', b'S', 26, 2, 64, 0x50]);
+        // Two adjacent copies of tile 0 use different 4 KiB CHR pages.
+        image[16 + 0x8000 + 0x42000] = 0xff;
+        image[16 + 0x8000 + 0x43000 + 8] = 0xff;
+        let mut cart = Cartridge::new(&parse(&image).unwrap()).unwrap();
+        cart.cpu_write(0x5105, 0, 0);
+        cart.cpu_write(0x5104, 1, 1);
+        cart.cpu_write(0x5130, 1, 2);
+        cart.cpu_write(0x5c00, 0x42, 3);
+        cart.cpu_write(0x5c01, 0x83, 4);
+        let mut ppu = Ppu::power();
+        ppu.vram.fill(0);
+        ppu.ctrl = 0x10;
+        ppu.mask = 0x0a;
+        ppu.pal[5] = 0x16;
+        ppu.pal[10] = 0x2a;
+        ppu.render_tiles(0, 4, &cart);
+        assert_eq!(ppu.raster.bg[..8], [0x16; 8]);
+        assert_eq!(ppu.raster.bg[8..16], [0x2a; 8]);
+        assert!(!cart.cacheable_nametables());
+        cart.cpu_write(0x5104, 0, 5);
+        assert!(cart.cacheable_nametables());
     }
 
     #[test]

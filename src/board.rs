@@ -61,8 +61,8 @@
 //! nametable slot to either kilobyte of nametable RAM, to the external RAM at
 //! `$5C00-$5FFF`, or to a fill page of the tile and attribute `$5106`/`$5107`
 //! name. A scanline counter (`$5203` target, `$5204` enable and status) clocks
-//! at the start of each rendered line. The sprite mode of `$5200` and the
-//! ExRAM attribute modes of `$5104` are stored but render like mode 0.
+//! at the start of each rendered line. `$5104` mode 1 selects per-tile CHR
+//! banks and palettes in ExRAM. Split-screen rendering is not implemented.
 
 mod discrete;
 mod mmc1;
@@ -527,8 +527,8 @@ impl Cartridge {
     }
 
     pub(crate) fn cacheable_nametables(&self) -> bool {
-        // MMC5 ExRAM and fill pages aren't described by the console's VRAM.
-        self.mapper != 5 || self.mmc5.nt & 0xaa == 0
+        // The row key does not track ExRAM attributes or fill pages.
+        self.mapper != 5 || (self.mmc5.nt & 0xaa == 0 && !self.extended_attributes())
     }
 
     #[inline]

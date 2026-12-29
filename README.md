@@ -60,7 +60,7 @@ mise run build:export
 - `check` runs formatting, lints, Rust docs and tests, including [native vs.
   libretro comparisons](tests/parity.rs) on generated cartridges.
 - `doctor:public` checks metadata and public pins, not gameplay. The first
-  Lab run builds and caches revision `9685e26` from GitHub with Cargo.
+  Lab run builds and caches revision `655818a` from GitHub with Cargo.
 - `build:export` builds the locked release workspace under `target/release/`.
   Keep `Cargo.lock` committed.
 
@@ -121,7 +121,7 @@ an edited file.
 
 ## Development
 
-The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/9685e26ec49bc7ca65b957d2e7d945cc77246497/CORE_SDK.md)
+The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/655818ac76ba708111c8a20aeb2397050bbb9985/CORE_SDK.md)
 adapter and libretro export share one Rust machine. Read the [architecture](PLAN.md)
 and [roadmap](ROADMAP.md) before implementing devices. For development only,
 set `RETROFLUX_LAB` to the absolute path of a trusted Lab executable to

@@ -1,6 +1,6 @@
 # Retroflux NES releases
 
-[Download v0.2.1](https://github.com/nchapman/retroflux-nes/releases/tag/v0.2.1).
+[Download v0.3.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.3.0).
 Choose the ZIP for Windows x86-64, Linux x86-64, Linux ARM 32-bit
 (`linux-armv7` for hard-float hosts such as the Miyoo Mini), macOS ARM64
 or Android ARM64. Verify its SHA-256 against `SHA256SUMS` before extracting. Keep
@@ -10,7 +10,7 @@ The Android library requires an arm64-v8a host (API 24+); it isn't an APK.
 The release workflow checks Android and Linux ARMv7 builds statically only.
 
 For complete corresponding source including locked dependencies, download
-`retroflux-nes-0.2.1-source-vendored.tar.gz` and follow `REBUILD.txt`.
+`retroflux-nes-0.3.0-source-vendored.tar.gz` and follow `REBUILD.txt`.
 The [release workflow](.github/workflows/release.yml) builds from that archive.
 GitHub's automatic source links don't include dependencies.
 

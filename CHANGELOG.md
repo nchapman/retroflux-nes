@@ -1,5 +1,10 @@
 # Retroflux NES changelog
 
+## 0.3.0 — 2026-12-29
+
+- Expand mapper coverage, add expansion audio and MMC5 extended backgrounds, and correct IRQ polling. Select the reference mixer before loading v0.2.1 states.
+- Link the Android ARM64 library for 16 KB memory pages.
+
 ## 0.2.1 — 2026-12-22
 
 - Add a Linux ARM 32-bit (ARMv7 hard-float) libretro build for devices

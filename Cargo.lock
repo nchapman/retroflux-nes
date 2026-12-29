@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-nes"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "retroflux-audio",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-nes-export-host"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libloading 0.9.1",
  "retroflux-libretro",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-nes-libretro"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "retroflux-libretro-export",
  "retroflux-nes",

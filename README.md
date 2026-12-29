@@ -14,7 +14,7 @@ Play Nintendo Entertainment System cartridges in Retroflux, RetroArch or another
    NES 2.0). No BIOS is required. You can use two standard NES controllers.
 
 The core uses NTSC timing only. It supports NROM (0), MMC1 (1), UxROM (2),
-CNROM (3), MMC3 (4), MMC5 (5) and AxROM (7). On `main`, it also supports
+CNROM (3), MMC3 (4), MMC5 (5) and AxROM (7). It also supports
 8 KiB NROM and mappers 9, 10, 13, 16, 18, 19, 21, 22, 23, 25, 26, 32,
 33, 34, 48, 65–70, 72, 75–78, 80, 82, 85, 87–89, 93, 95, 96, 105, 118,
 119, 140, 152–155, 157, 159, 180, 184, 185, 188, 206 and 210. For 23 and
@@ -37,8 +37,8 @@ Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
 Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM
 as a battery save; its 128-byte sound RAM belongs to save states only.
 
-**Moving from v0.2.1 to `main`?** The release uses reference audio and has
-no mixer setting. On `main`, select `reference` under **Audio mixer** and
+**Moving from v0.2.1 to v0.3.0?** The older version uses reference audio and has
+no mixer setting. In v0.3.0, select `reference` under **Audio mixer** and
 reload the cartridge before loading an old state. The new default is
 `bandlimited`.
 
@@ -60,7 +60,7 @@ mise run build:export
 - `check` runs formatting, lints, Rust docs and tests, including [native vs.
   libretro comparisons](tests/parity.rs) on generated cartridges.
 - `doctor:public` checks metadata and public pins, not gameplay. The first
-  Lab run builds and caches revision `b6e28c7` from GitHub with Cargo.
+  Lab run builds and caches revision `9685e26` from GitHub with Cargo.
 - `build:export` builds the locked release workspace under `target/release/`.
   Keep `Cargo.lock` committed.
 
@@ -99,7 +99,7 @@ Reset and state restore don't change host settings.
 | `retroflux_nes_aspect` | `reference` (8:7 pixels) | `4:3` display, `square` pixels |
 | `retroflux_nes_sprite_limit` | `hardware` (8 per line) | `unlimited` (up to 64) |
 | `retroflux_nes_opposing_directions` | `allowed` | `neutral` |
-| `retroflux_nes_audio` (`main` only, reload required) | `bandlimited` | `reference` |
+| `retroflux_nes_audio` (reload required) | `bandlimited` | `reference` |
 
 The band-limited mixer reduces aliasing from pulse and noise. It uses an
 original 192 kHz intermediate mix with a 64-tap low-pass before 48 kHz
@@ -121,7 +121,7 @@ an edited file.
 
 ## Development
 
-The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md)
+The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/9685e26ec49bc7ca65b957d2e7d945cc77246497/CORE_SDK.md)
 adapter and libretro export share one Rust machine. Read the [architecture](PLAN.md)
 and [roadmap](ROADMAP.md) before implementing devices. For development only,
 set `RETROFLUX_LAB` to the absolute path of a trusted Lab executable to

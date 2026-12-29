@@ -398,8 +398,8 @@ impl Ppu {
             return NMI_DOT;
         }
         let first = match cart.mapper() {
-            4 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
-            4 => self.vis_base() + IRQ_DOT,
+            4 | 76 | 118 | 119 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
+            4 | 76 | 118 | 119 => self.vis_base() + IRQ_DOT,
             5 => self.vis_base() + LINE_HOOK_DOT,
             _ => return end,
         };
@@ -453,8 +453,17 @@ impl Ppu {
             PRERENDER_HOOK => {
                 self.raster.hook_pending = self.hook_enabled();
                 self.fire_hook(cart);
+                if self.rendering() {
+                    cart.observe_ppu(0x2000);
+                    cart.observe_ppu(0);
+                }
             }
-            ADDR_RELOAD => self.start_visible(),
+            ADDR_RELOAD => {
+                self.start_visible();
+                if self.rendering() {
+                    cart.observe_ppu(self.refresh_addr & 0x3fff);
+                }
+            }
             _ => {}
         }
     }
@@ -544,7 +553,7 @@ impl Ppu {
 
     /// Bring the current scanline up to `dots` (frame dot): tiles the CPU has
     /// already reached are rendered with the state before the pending change.
-    pub(crate) fn line_update(&mut self, dots: u32, cart: &Cartridge) {
+    pub(crate) fn line_update(&mut self, dots: u32, cart: &mut Cartridge) {
         if self.raster.active {
             let lastpixel = dots as i32 - self.raster.armed_at;
             self.refresh_line(lastpixel, cart);
@@ -575,7 +584,7 @@ impl Ppu {
     }
 
     /// Draw tiles `firsttile..lastpixel / 8`, applying the owed address updates.
-    fn refresh_line(&mut self, lastpixel: i32, cart: &Cartridge) {
+    fn refresh_line(&mut self, lastpixel: i32, cart: &mut Cartridge) {
         let lasttile = self.render_end(lastpixel);
         let firsttile = self.raster.firsttile;
         if lasttile <= firsttile {
@@ -736,7 +745,7 @@ impl Ppu {
 
     // ----- background -----------------------------------------------------
 
-    fn render_span(&mut self, firsttile: i32, lasttile: i32, cart: &Cartridge, shift: u8) {
+    fn render_span(&mut self, firsttile: i32, lasttile: i32, cart: &mut Cartridge, shift: u8) {
         let mut addr = self.refresh_addr;
         let vofs = (u16::from(self.ctrl & 0x10) << 8) | ((addr >> 12) & 7);
         let sprite16 = self.ctrl & 0x20 != 0;
@@ -747,6 +756,8 @@ impl Ppu {
         // if the CPU changed it or fine X since the last batch of fetches.
         let palettes = background_palettes(&self.pal);
         let mut left = tile_pixels(&palettes, latch, lo >> 8, hi >> 8);
+        let extended = cart.extended_attributes();
+        let observed = cart.observes_ppu();
         let mut attr = 0;
         for x in firsttile..lasttile {
             let right = tile_pixels(&palettes, latch >> 2, lo, hi);
@@ -763,22 +774,37 @@ impl Ppu {
 
             let nt = addr & 0x0fff;
             let tile = cart.nametable_read(0x2000 | nt, &self.vram);
-            // Each attribute byte covers four adjacent tiles. Never reuse it
-            // across a CPU access, which can change RAM or mapper state.
-            if x == firsttile || nt & 3 == 0 {
-                let a = 0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7);
-                attr = cart.nametable_read(a, &self.vram) >> ((nt >> 4) & 4);
-            }
-            let cc = (attr >> (nt & 2)) & 3;
-            latch = (latch >> 2) | (cc << 2);
             let vadr = (u16::from(tile) << 4) | vofs;
-            let (a, b) = cart.background_planes(vadr, sprite16);
+            // fb919fb pputile.h resolves the pattern pointer before the
+            // pattern hook: a latch affects the *following* tile.
+            if observed {
+                cart.observe_ppu(0x2000 | nt);
+            }
+            let (cc, a, b) = if extended {
+                cart.extended_tile(nt, vadr)
+            } else {
+                // A normal attribute byte covers four adjacent tiles. Never
+                // reuse it across a CPU access that can change RAM or banks.
+                if observed || x == firsttile || nt & 3 == 0 {
+                    let a = 0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7);
+                    attr = cart.nametable_read(a, &self.vram) >> ((nt >> 4) & 4);
+                }
+                let (a, b) = cart.background_planes(vadr, sprite16);
+                ((attr >> (nt & 2)) & 3, a, b)
+            };
+            if observed {
+                cart.observe_ppu(vadr);
+            }
+            latch = (latch >> 2) | (cc << 2);
             lo = (lo << 8) | u32::from(a);
             hi = (hi << 8) | u32::from(b);
             if addr & 0x1f == 0x1f {
                 addr ^= 0x041f;
             } else {
                 addr += 1;
+            }
+            if observed {
+                cart.observe_ppu(0x2000 | (addr & 4095));
             }
         }
         self.refresh_addr = addr;
@@ -787,7 +813,7 @@ impl Ppu {
         self.raster.pline = p;
     }
 
-    fn render_tiles(&mut self, firsttile: i32, lasttile: i32, cart: &Cartridge) {
+    fn render_tiles(&mut self, firsttile: i32, lasttile: i32, cart: &mut Cartridge) {
         self.render_span(firsttile, lasttile, cart, (self.x_offset & 7) * 8);
         if firsttile <= 2 && lasttile > 2 && self.mask & 2 == 0 {
             self.raster.bg[..8].fill(self.pal[0] | BEHIND);
@@ -878,7 +904,7 @@ impl Ppu {
 
     /// Evaluate OAM for scanline `n` (displayed on line `n + 1`). Keep the
     /// hardware overflow flag and first eight fetches even in unlimited mode.
-    fn fetch_sprites(&mut self, n: usize, cart: &Cartridge) {
+    fn fetch_sprites(&mut self, n: usize, cart: &mut Cartridge) {
         self.raster.numsprites = 0;
         self.extra_sprites.clear();
         self.raster.blurp = false;
@@ -917,11 +943,17 @@ impl Ppu {
             add(Counter::SpriteRows, 1);
             let (lo, hi) = (cart.ppu_read_sprite(row), cart.ppu_read_sprite(row + 8));
             if self.raster.numsprites < 8 {
+                cart.observe_ppu(0x2000);
+                cart.observe_ppu(row);
                 self.raster.sprbuf[self.raster.numsprites] = (lo, hi, attr, x);
                 self.raster.numsprites += 1;
             } else {
                 self.extra_sprites.push((lo, hi, attr, x));
             }
+        }
+        if self.raster.numsprites < 8 {
+            cart.observe_ppu(0x2000);
+            cart.observe_ppu(vofs as u16);
         }
     }
 
@@ -1004,7 +1036,7 @@ impl Ppu {
     }
 
     /// Read a PPU register (`addr` is $2000-$2007 mirrored) at frame dot `dots`.
-    pub fn read(&mut self, addr: u16, dots: u32, cart: &Cartridge) -> u8 {
+    pub fn read(&mut self, addr: u16, dots: u32, cart: &mut Cartridge) -> u8 {
         let r = addr & 7;
         if r == 7 || self.raster.sphitx != NO_HIT || cart.watches_line() {
             self.line_update(dots, cart);
@@ -1022,8 +1054,9 @@ impl Ppu {
         }
     }
 
-    fn read_data(&mut self, dots: u32, cart: &Cartridge) -> u8 {
+    fn read_data(&mut self, dots: u32, cart: &mut Cartridge) -> u8 {
         let tmp = self.refresh_addr & 0x3fff;
+        cart.observe_ppu(tmp);
         let ret = if tmp >= 0x3f00 {
             self.vram_buffer = self.vram_read((tmp - 0x1000) & 0x3fff, cart);
             self.read_palette(tmp)
@@ -1040,6 +1073,7 @@ impl Ppu {
         } else {
             self.refresh_addr = self.refresh_addr.wrapping_add(1);
         }
+        cart.observe_ppu(self.refresh_addr & 0x3fff);
         ret
     }
 
@@ -1098,6 +1132,9 @@ impl Ppu {
             6 => {
                 self.line_update(dots, cart);
                 self.write_addr(v);
+                if self.vtoggle == 0 {
+                    cart.observe_ppu(self.refresh_addr);
+                }
             }
             7 => {
                 let tmp = self.refresh_addr & 0x3fff;
@@ -1107,6 +1144,7 @@ impl Ppu {
                 } else {
                     self.refresh_addr = self.refresh_addr.wrapping_add(1);
                 }
+                cart.observe_ppu(self.refresh_addr & 0x3fff);
             }
             _ => {}
         }
@@ -1332,6 +1370,33 @@ mod tests {
     }
 
     #[test]
+    fn mmc5_extended_attributes_select_chr_and_palette_per_tile() {
+        let mut image = vec![0; 16 + 0x8000 + 0x80000];
+        image[..7].copy_from_slice(&[b'N', b'E', b'S', 26, 2, 64, 0x50]);
+        // Two adjacent copies of tile 0 use different 4 KiB CHR pages.
+        image[16 + 0x8000 + 0x42000] = 0xff;
+        image[16 + 0x8000 + 0x43000 + 8] = 0xff;
+        let mut cart = Cartridge::new(&parse(&image).unwrap()).unwrap();
+        cart.cpu_write(0x5105, 0, 0);
+        cart.cpu_write(0x5104, 1, 1);
+        cart.cpu_write(0x5130, 1, 2);
+        cart.cpu_write(0x5c00, 0x42, 3);
+        cart.cpu_write(0x5c01, 0x83, 4);
+        let mut ppu = Ppu::power();
+        ppu.vram.fill(0);
+        ppu.ctrl = 0x10;
+        ppu.mask = 0x0a;
+        ppu.pal[5] = 0x16;
+        ppu.pal[10] = 0x2a;
+        ppu.render_tiles(0, 4, &mut cart);
+        assert_eq!(ppu.raster.bg[..8], [0x16; 8]);
+        assert_eq!(ppu.raster.bg[8..16], [0x2a; 8]);
+        assert!(!cart.cacheable_nametables());
+        cart.cpu_write(0x5104, 0, 5);
+        assert!(cart.cacheable_nametables());
+    }
+
+    #[test]
     fn background_pattern_table_comes_from_control_bit_4() {
         let (mut ppu, mut cart) = ready();
         fill_tile(&mut cart, 0, 1, 1);
@@ -1495,7 +1560,7 @@ mod tests {
         let d = ppu.line_dot(10, 251);
         ppu.advance(d, &mut cart);
         assert_eq!(ppu.tiles_drawn(), 0, "nothing drawn before the read");
-        ppu.read(0x2002, d, &cart);
+        ppu.read(0x2002, d, &mut cart);
         assert_eq!(ppu.tiles_drawn(), 34, "the read drew the rest of the line");
         ppu.advance(FRAME_DOTS, &mut cart);
         // Scanline 10 shows row 6 of the tile and scanline 11 row 7: the line
@@ -1517,7 +1582,7 @@ mod tests {
             for off in [31, 32, 33, 34] {
                 let d = ppu.line_dot(16, off);
                 ppu.advance(d, &mut cart);
-                hits.push(ppu.read(0x2002, d, &cart) & 0x40 != 0);
+                hits.push(ppu.read(0x2002, d, &mut cart) & 0x40 != 0);
             }
             hits
         };
@@ -1582,8 +1647,8 @@ mod tests {
         // the line up to itself, 14 tiles, leaving the address at $202E. The
         // read returns the buffer, the next read the byte under $202E; each
         // increments fine Y instead of the address during rendering.
-        assert_eq!(ppu.read(0x2007, d, &cart), 0x00);
-        assert_eq!(ppu.read(0x2007, d, &cart), 0x5a);
+        assert_eq!(ppu.read(0x2007, d, &mut cart), 0x00);
+        assert_eq!(ppu.read(0x2007, d, &mut cart), 0x5a);
         assert_eq!(ppu.refresh_addr, 0x402e);
     }
 
@@ -1607,8 +1672,8 @@ mod tests {
         ppu.write(0x2006, 0x00, 0, &mut cart);
         // Writes do not fill the read buffer; each read returns the previous
         // address's byte, loaded by the read before it (still stepping by 32).
-        assert_eq!(ppu.read(0x2007, 0, &cart), 0x00);
-        assert_eq!(ppu.read(0x2007, 0, &cart), 0x33);
-        assert_eq!(ppu.read(0x2007, 0, &cart), 0x44);
+        assert_eq!(ppu.read(0x2007, 0, &mut cart), 0x00);
+        assert_eq!(ppu.read(0x2007, 0, &mut cart), 0x33);
+        assert_eq!(ppu.read(0x2007, 0, &mut cart), 0x44);
     }
 }

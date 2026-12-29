@@ -1,16 +1,53 @@
-# retroflux-nes
+# Retroflux NES
 
-[Download v0.2.1](https://github.com/nchapman/retroflux-nes/releases/tag/v0.2.1) · [Core installation](RELEASE.md)
+Play Nintendo Entertainment System cartridges in Retroflux, RetroArch or another libretro frontend.
 
-An NES emulator targeting parity with the pinned FCEUmm on 57 frozen routes (NROM, UxROM,
-CNROM, AxROM, MMC1, MMC3 and MMC5). `src/machine.rs` owns deterministic state,
-`src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md),
-and `libretro/` exports the same implementation; `tests/parity.rs` runs both
-side by side. No ROM or reference is required for `mise run check`.
+[Releases](https://github.com/nchapman/retroflux-nes/releases) · [Installation and checksums](RELEASE.md) · [Core options](#core-options) · [Saves](#saves)
 
-Install mise and a C compiler/linker (on Linux also install `pkg-config`,
-`libasound2-dev` and `libudev-dev`). Review `mise.toml`, then run:
+## Quick start
+
+1. Download the core ZIP for your frontend's OS and CPU, check it against
+   `SHA256SUMS` and extract it. Load only trusted cores: they run native code.
+2. In RetroArch, copy the library to **Cores** and the `.info` file to **Core Info**.
+   Use **Load Core** to select Retroflux NES.
+3. Choose **Load Content** and open your own `.nes` cartridge image (iNES or
+   NES 2.0). No BIOS is required. You can use two standard NES controllers.
+
+The core uses NTSC timing only. It supports NROM (0), MMC1 (1), UxROM (2),
+CNROM (3), MMC3 (4), MMC5 (5) and AxROM (7). On `main`, it also supports
+8 KiB NROM and mappers 9, 10, 13, 16, 18, 19, 21, 22, 23, 25, 26, 32,
+33, 34, 48, 65–70, 72, 75–78, 80, 82, 85, 87–89, 93, 95, 96, 105, 118,
+119, 140, 152–155, 157, 159, 180, 184, 185, 188, 206 and 210. For 23 and
+25, NES 2.0 submapper 3 selects VRC2; submappers 0–2 select VRC4.
+Mapper 119 requires 64 KiB of CHR ROM. Not every board variant or ROM size works.
+
+Expansion audio includes N163 wavetable, VRC6B pulse and saw, VRC7 FM and
+Sunsoft 5B tones (not noise or envelopes). MMC5 graphics support is partial.
+The core doesn't emulate the Famicom Disk System or special peripherals.
+Datach runs with the scanner idle; there is no barcode, drawing tablet or
+karaoke microphone input. The competition timer uses the default DIP setting.
+
+## Saves
+
+The frontend manages battery-backed and EEPROM saves separately from save
+states. Loading a state won't roll back the live battery data. Back up
+in-game saves separately and restore states with the same cartridge and mixer.
+
+Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
+Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM
+as a battery save; its 128-byte sound RAM belongs to save states only.
+
+**Moving from v0.2.1 to `main`?** The release uses reference audio and has
+no mixer setting. On `main`, select `reference` under **Audio mixer** and
+reload the cartridge before loading an old state. The new default is
+`bandlimited`.
+
+## Build and test
+
+From the checkout root, use [mise](https://mise.jdx.dev/), Python 3, a POSIX
+shell and a C compiler/linker. On Ubuntu also install `pkg-config`,
+`libasound2-dev` and `libudev-dev`. Review [mise.toml](mise.toml), then run
+these public checks without a game or reference core:
 
 ```sh
 mise trust
@@ -20,66 +57,40 @@ mise run doctor:public
 mise run build:export
 ```
 
-Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
-fetches revision `b6e28c7` from GitHub, builds it with Cargo and caches it
-across projects. To use a trusted development build of Lab, set
-`RETROFLUX_LAB` to its executable path.
+- `check` runs formatting, lints, Rust docs and tests, including [native vs.
+  libretro comparisons](tests/parity.rs) on generated cartridges.
+- `doctor:public` checks metadata and public pins, not gameplay. The first
+  Lab run builds and caches revision `b6e28c7` from GitHub with Cargo.
+- `build:export` builds the locked release workspace under `target/release/`.
+  Keep `Cargo.lock` committed.
 
-CI runs the three ROM-free gates above. `check` includes synthetic native/export
-parity tests. A rejected snapshot leaves the native session and libretro
-export playable with live battery data intact. The generic `LibretroSession`
-loader still stops on rejection, so `tools/export-host/tests/restore.rs`
-checks recovery directly through the built library's C entry points.
-`doctor:public` checks project metadata and public pins, not
-private files or emulator behavior. `build:export` builds the locked release
-workspace. Keep `Cargo.lock` committed.
-See [quality checks](docs/quality.md) for coverage, dependency audits,
-advisory lints and ROM-free benchmark comparisons.
-With the Retroflux frontend on PATH, try the debug build (Linux: use `.so`):
+[Linux CI](.github/workflows/ci.yml) also runs [export conformance](RELEASE.md#check-the-actual-export)
+with an original test cartridge and checks [native coverage](docs/quality.md).
+To try the release build with Retroflux on PATH and your own `game.nes`
+(macOS example; use `.so` on Linux):
 
 ```sh
-retroflux run --core target/debug/libretroflux_nes_libretro.dylib --headless --frames 60 game.nes
+retroflux run --core target/release/libretroflux_nes_libretro.dylib --headless --frames 60 game.nes
 ```
-
-See [v0.1 release preparation](RELEASE.md) for the original test cartridge,
-export checks, RetroArch metadata and remaining distribution gates.
-
-The core uses checked CPU decoders.
 
 ## Release preflight
 
-Use the pinned Lab (unset `RETROFLUX_LAB`). Copy `retroflux.local.example.toml`
-to `retroflux.local.toml` if missing. Check **existing** configurations too:
-`paths.candidate` must point to `target/release/libretroflux_nes_libretro.dylib`
-(`.so` on Linux), not a stale debug build. Lab uses the configured path; the
-build does not rewrite it. Supply the trusted pinned reference and restore the
-[private frozen workspaces](suites/gameplay/README.md#replay-offline).
+Public tests don't establish gameplay parity. The private acceptance suites
+compare 50 short NTSC routes and 7 TAS movies against pinned FCEUmm using
+`reference` audio, not the new playback default. List the suites with
+`mise run lab -- suite list`.
 
-```sh
-mise run release:check
-```
-
-This runs `check`, `doctor:public`, `audit`, `coverage` and `verify:full`
-in order. It does not publish. For diagnosis, run these separately:
-
-- `mise run build:export` then `mise run doctor` checks local acceptance inputs.
-- `mise run verify` builds and compares all 50 NTSC routes and 7 TAS movies.
-- `mise run verify:tas` builds and compares just the 7 movies.
-- `mise run verify:full` builds, runs the local doctor, verifies acceptance,
-  then checks reset and state restore across both acceptance suites. Neither
-  contains a battery cartridge. Run the separate [battery compatibility
-  check](suites/gameplay/README.md#battery-compatibility) for real save RAM.
-
-Missing private inputs block release verification. Do not regenerate them or
-change pins. Record the revision, lock digests, counts and first difference;
-see the [replay commands](suites/gameplay/README.md#replay-offline) to isolate
-a case. For timing after correctness checks, see [bench](docs/PERFORMANCE.md).
+Follow [private verification](RELEASE.md#private-verification) to configure
+`paths.candidate` and run `mise run release:check` without publishing.
+Neither acceptance suite covers battery saves. Run the [battery compatibility
+check](suites/gameplay/README.md#battery-compatibility) separately.
+For timing after correctness checks, see [benchmarks](docs/PERFORMANCE.md).
 
 ## Core options
 
-Use the frontend's core options menu or pass these keys to the SDK's
-`NativeSession::load_with_options` and `set_option`. Settings belong to the host:
-reset and save-state restore don't change them.
+Use the frontend's core options menu. Native hosts can pass these keys to
+`NativeSession::load_with_options` and use `set_option` for live changes.
+Reset and state restore don't change host settings.
 
 | Setting | Default | Other values |
 |---|---|---|
@@ -88,16 +99,12 @@ reset and save-state restore don't change them.
 | `retroflux_nes_aspect` | `reference` (8:7 pixels) | `4:3` display, `square` pixels |
 | `retroflux_nes_sprite_limit` | `hardware` (8 per line) | `unlimited` (up to 64) |
 | `retroflux_nes_opposing_directions` | `allowed` | `neutral` |
+| `retroflux_nes_audio` (`main` only, reload required) | `bandlimited` | `reference` |
 
-The startup-only `retroflux_nes_audio` option defaults to `bandlimited` in
-both the native SDK and libretro to reduce high-frequency foldback from
-pulse and noise.
-This is an original 192 kHz intermediate mix with a 64-tap low-pass before
-48 kHz output, not FCEUmm High or Very High. It adds about 0.16 ms of delay.
-Restore states with the mixer that created them. For states made with the
-previous default, select `reference` and reload the cartridge before
-restoring. The Lab NTSC mode explicitly selects `reference` for frozen
-replays; everyday audio is not expected to match FCEUmm byte for byte.
+The band-limited mixer reduces aliasing from pulse and noise. It uses an
+original 192 kHz intermediate mix with a 64-tap low-pass before 48 kHz
+output, not FCEUmm High or Very High. It adds about 0.16 ms of delay.
+See [Saves](#saves) before switching mixers.
 
 Other changes apply on the next frame. If the frontend rejects a live video mode
 change, reload the cartridge with the new settings. Cropping hides eight
@@ -114,10 +121,11 @@ an edited file.
 
 ## Development
 
-Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.
-Keep binaries, firmware, content, saves, recordings and credentials private.
-Loading a core runs native code; use only trusted libraries.
-See [gameplay verification](suites/gameplay/README.md) for project commands.
+The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md)
+adapter and libretro export share one Rust machine. Read the [architecture](PLAN.md)
+and [roadmap](ROADMAP.md) before implementing devices. For development only,
+set `RETROFLUX_LAB` to the absolute path of a trusted Lab executable to
+bypass the pin. Keep binaries, content, saves, recordings and credentials private.
 
 ## License
 

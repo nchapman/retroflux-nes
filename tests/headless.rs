@@ -53,8 +53,8 @@ fn unsupported_mapper_reports_header_and_supported_ids() {
     use retroflux_sdk::Emulator;
 
     let mut rom = tiny_rom();
-    rom[6] = 0x90;
-    for (flags, mapper) in [(0, "mapper 9"), (0x08, "mapper 265")] {
+    rom[6] = 0xb0;
+    for (flags, mapper) in [(0, "mapper 11"), (0x08, "mapper 267")] {
         rom[7] = flags;
         rom[8] = 0x31;
         let error = Core::load(Content::Bytes(&rom)).err().unwrap().to_string();

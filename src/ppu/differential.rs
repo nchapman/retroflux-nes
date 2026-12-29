@@ -54,7 +54,7 @@ fn scalar_span(p: &mut Ppu, first: i32, last: i32, cart: &Cartridge) {
 
 #[test]
 fn packed_spans_match_scalar_fetches_across_scroll_and_palette_changes() {
-    let cart = patterned_cart();
+    let mut cart = patterned_cart();
     let mut fast = Ppu::power();
     fast.vram = std::array::from_fn(|i| (i * 149 + i / 9) as u8);
     let mut slow = fast.clone();
@@ -77,7 +77,7 @@ fn packed_spans_match_scalar_fetches_across_scroll_and_palette_changes() {
                 p.vram[0x3c0..0x400].fill((seed + last as u16) as u8);
                 p.raster.firsttile = last;
             }
-            fast.render_tiles(first, last, &cart);
+            fast.render_tiles(first, last, &mut cart);
             scalar_span(&mut slow, first, last, &cart);
             assert_eq!(fast.refresh_addr, slow.refresh_addr);
             assert_eq!(fast.raster.pshift, slow.raster.pshift);
@@ -221,25 +221,25 @@ fn sprite_selection_tracks_oam_writes_dma_and_midframe_height_changes() {
     let mut cart = patterned_cart();
     let mut p = Ppu::power();
     p.transfer_oam(&[255; 256]);
-    p.fetch_sprites(0, &cart);
+    p.fetch_sprites(0, &mut cart);
     assert_eq!(p.raster.numsprites, 0);
     p.write_oam(0);
-    p.fetch_sprites(7, &cart);
+    p.fetch_sprites(7, &mut cart);
     assert!(p.raster.blurp);
-    p.fetch_sprites(8, &cart);
+    p.fetch_sprites(8, &mut cart);
     assert_eq!(p.raster.numsprites, 0);
     p.ctrl = 0x20;
-    p.fetch_sprites(15, &cart);
+    p.fetch_sprites(15, &mut cart);
     assert_eq!(p.raster.numsprites, 1);
     p.write(0x2003, 0, 0, &mut cart);
     p.transfer_oam(&[255; 256]);
-    p.fetch_sprites(15, &cart);
+    p.fetch_sprites(15, &mut cart);
     assert_eq!(p.raster.numsprites, 0);
 }
 
 #[test]
 fn sprite_selection_matches_ordered_oam_scan() {
-    let cart = patterned_cart();
+    let mut cart = patterned_cart();
     let mut p = Ppu::power();
     for height in [8, 16] {
         p.ctrl = if height == 16 { 32 } else { 8 };
@@ -268,7 +268,7 @@ fn sprite_selection_matches_ordered_oam_scan() {
                 }
             }
             p.status = 0x40;
-            p.fetch_sprites(n, &cart);
+            p.fetch_sprites(n, &mut cart);
             assert_eq!(p.raster.sprbuf, expected);
             assert_eq!(p.raster.numsprites, count.min(8));
             assert_eq!(p.raster.blurp, zero);
@@ -297,7 +297,7 @@ fn unlimited_sprites_show_the_last_oam_entry_without_changing_priority_or_overfl
     for unlimited in [false, true, false] {
         p.configure_video(HEIGHT, &Palette::Reference, unlimited);
         p.status = 0;
-        p.fetch_sprites(0, &cart);
+        p.fetch_sprites(0, &mut cart);
         p.build_sprite_line();
         assert_eq!(p.status, 0x20);
         assert_eq!((p.raster.sphitx, p.raster.sphitdata), (8, 0xff));

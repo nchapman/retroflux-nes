@@ -80,6 +80,34 @@ enum Interrupt {
     Brk,
 }
 
+// A jammed CPU and a late mask change are mutually exclusive. Preserve the
+// v1 jam flag's byte and its original 0/1 meanings in existing snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Boundary {
+    Ready = 0,
+    Jammed = 1,
+    MaskChanged = 2,
+}
+
+impl crate::snapshot::Pack for Boundary {
+    fn size(&self) -> usize {
+        1
+    }
+    fn put(&self, w: &mut crate::snapshot::Writer) -> crate::snapshot::Result<()> {
+        (*self as u8).put(w)
+    }
+    fn get(&mut self, r: &mut crate::snapshot::Reader) -> crate::snapshot::Result<()> {
+        *self = match r.read::<u8>()? {
+            0 => Self::Ready,
+            1 => Self::Jammed,
+            2 => Self::MaskChanged,
+            _ => return Err(crate::snapshot::SnapshotError::Value("CPU boundary")),
+        };
+        Ok(())
+    }
+}
+
 /// The 2A03 register file and timing state.
 #[derive(Clone, Debug)]
 pub struct Cpu {
@@ -105,7 +133,7 @@ pub struct Cpu {
     /// Level-sensitive IRQ line (APU frame counter and mapper).
     pub irq_line: bool,
     reset_pending: bool,
-    jammed: bool,
+    boundary: Boundary,
 }
 
 impl Default for Cpu {
@@ -127,7 +155,7 @@ snapshot_record!(Cpu {
     nmi_delayed,
     irq_line,
     reset_pending,
-    jammed,
+    boundary,
 });
 
 impl Cpu {
@@ -146,7 +174,7 @@ impl Cpu {
             nmi_delayed: false,
             irq_line: false,
             reset_pending: true,
-            jammed: false,
+            boundary: Boundary::Ready,
         }
     }
 
@@ -208,18 +236,29 @@ impl Cpu {
         self.load_vector(bus, vector);
     }
 
-    // Poll the live I flag at the step boundary. A delayed NMI needs a
-    // boundary even though it doesn't take the vector on this step.
+    // CLI, SEI and PLP change I after the interrupt poll. Only a transition
+    // matters: for one boundary, sample the opposite of the live bit. RTI
+    // restores P early enough to use its new mask immediately.
+    fn set_status_late(&mut self, status: u8) {
+        if (self.p ^ status) & I != 0 {
+            self.boundary = Boundary::MaskChanged;
+        }
+        self.p = status;
+    }
+
+    #[inline]
+    fn irq_pending(&self) -> bool {
+        self.irq_line & ((self.p & I == 0) ^ (self.boundary == Boundary::MaskChanged))
+    }
+
+    // A delayed NMI needs a boundary even before it takes the vector.
     #[inline]
     fn needs_poll(&self) -> bool {
-        self.reset_pending
-            | self.nmi_delayed
-            | self.nmi_pending
-            | (self.irq_line & (self.p & I == 0))
+        self.reset_pending | self.nmi_delayed | self.nmi_pending | self.irq_pending()
     }
 
     pub(crate) fn can_idle(&self) -> bool {
-        !self.jammed && !self.needs_poll()
+        self.boundary == Boundary::Ready && !self.needs_poll()
     }
 
     /// Execute one instruction (or interrupt), returning cycles consumed.
@@ -228,6 +267,9 @@ impl Cpu {
         let start = self.ts;
         if self.needs_poll() && self.service_interrupt(bus) {
             return (self.ts - start) as u32;
+        }
+        if self.boundary == Boundary::MaskChanged {
+            self.boundary = Boundary::Ready;
         }
         let op = bus.opcode(self.pc, self.ts);
         let base = CYC[op as usize] as u64;
@@ -252,7 +294,7 @@ impl Cpu {
         if self.reset_pending {
             self.load_vector(bus, 0xfffc);
             self.p = I;
-            self.jammed = false;
+            self.boundary = Boundary::Ready;
             // The reference's reset replaces every pending interrupt request.
             self.nmi_pending = false;
             self.nmi_delayed = false;
@@ -265,18 +307,19 @@ impl Cpu {
             self.nmi_pending = true;
             return false;
         }
-        if self.jammed {
+        if self.boundary == Boundary::Jammed {
             return false;
         }
         let source = if std::mem::take(&mut self.nmi_pending) {
             Interrupt::Nmi
         } else {
             // The only remaining reason for needs_poll() is an unmasked IRQ.
-            debug_assert!(self.irq_line && self.p & I == 0);
+            debug_assert!(self.irq_pending());
             Interrupt::Irq
         };
         // No sound hook until the handler's first opcode.
         self.ts += 7;
+        self.boundary = Boundary::Ready;
         self.enter_interrupt(bus, source);
         true
     }
@@ -298,7 +341,7 @@ impl Cpu {
     /// KIL: the reference charges the opcode plus 255 cycles and refetches it
     /// (the PC is left on the opcode); interrupts stay masked until reset.
     fn jam(&mut self) {
-        self.jammed = true;
+        self.boundary = Boundary::Jammed;
         self.pc = self.pc.wrapping_sub(1);
         self.ts += 255;
     }
@@ -809,7 +852,7 @@ mod tests {
                 _ => (0, false),
             };
             assert_eq!(
-                (cycles, cpu.jammed),
+                (cycles, cpu.boundary == Boundary::Jammed),
                 (bus.ticks + extra, jammed),
                 "penalty/jam ${op:02x}: {cpu:?} {:?}",
                 bus.events
@@ -1262,6 +1305,49 @@ mod tests {
         assert_eq!(cpu.step(&mut bus), 7);
         assert_eq!(cpu.step(&mut bus), 2);
         assert_eq!(bus.events.last(), Some(&Tick(11, 17)));
+    }
+
+    // Keep the inlined decoder out of the test stack frame.
+    #[inline(never)]
+    fn step_once(cpu: &mut Cpu, bus: &mut RamBus) -> u32 {
+        cpu.step(bus)
+    }
+
+    #[test]
+    fn cli_before_rti_does_not_vector_a_masked_frame_irq() {
+        let (mut cpu, mut bus) = boot(&[0x58, 0x40]);
+        cpu.irq_line = true;
+        cpu.s = 0xfa;
+        bus.load(0x1fb, &[I, 0x34, 0x92]);
+        assert_eq!(step_once(&mut cpu, &mut bus), 2);
+        assert_eq!(
+            step_once(&mut cpu, &mut bus),
+            6,
+            "RTI runs before the new mask is polled"
+        );
+        assert_eq!(cpu.pc, 0x9234);
+        assert!(cpu.can_idle());
+    }
+
+    #[test]
+    fn late_irq_mask_changes_last_one_poll_and_survive_restore() {
+        use crate::snapshot::{Pack, Reader};
+        for op in [0x58, 0x28] {
+            let (mut cpu, mut bus) = boot(&[op, 0xea]);
+            bus.ram[0x1fe] = 0;
+            step_once(&mut cpu, &mut bus);
+            let state = cpu.record();
+            let mut restored = Cpu::power();
+            restored.get(&mut Reader::new(&state)).unwrap();
+            restored.irq_line = true;
+            assert_eq!(step_once(&mut restored, &mut bus), 2);
+            assert_eq!(step_once(&mut restored, &mut bus), 7);
+        }
+        let (mut cpu, mut bus) = boot(&[0x78, 0xea]);
+        cpu.p = 0;
+        step_once(&mut cpu, &mut bus);
+        cpu.irq_line = true;
+        assert_eq!(step_once(&mut cpu, &mut bus), 7, "IRQ sampled during SEI");
     }
 
     #[test]

@@ -6,7 +6,8 @@ Choose the ZIP for Windows x86-64, Linux x86-64, Linux ARM 32-bit
 or Android ARM64. Verify its SHA-256 against `SHA256SUMS` before extracting. Keep
 the license and notices with the library. In RetroArch, put the library
 in the cores directory and the `.info` file in the core info directory.
-Android packages are libraries, not APKs.
+The Android library requires an arm64-v8a host (API 24+); it isn't an APK.
+The release workflow checks Android and Linux ARMv7 builds statically only.
 
 For complete corresponding source including locked dependencies, download
 `retroflux-nes-0.2.1-source-vendored.tar.gz` and follow `REBUILD.txt`.
@@ -31,30 +32,58 @@ mise run conformance
 python3 -B tools/conformance.py --core /absolute/path/to/retroflux_nes_libretro.dylib
 ```
 
-Unlike the native fixture tests in `mise run check`, this separate task executes
-the compiled library. The default builds a locked release export for this host. The probe generates
-an original `.nes` test cartridge in a temporary directory. It requires
-software video, stereo samples, save RAM, state continuation, reset and reload.
+`mise run check` already compares the native machine with the compiled
+export. This separate task runs Lab against a locked release build for
+this host or the library you specify and generates RetroArch metadata.
+The probe creates an original `.nes` cartridge in a temporary directory.
+It requires software video, stereo samples, save RAM, state continuation,
+reset and reload.
 It uses neutral input and no user data. It checks callback delivery, not
 sound quality, reference accuracy or all hardware modes. On success review
 `target/info/retroflux_nes_libretro.info` against the
 [declarations](libretro/core-info.toml) and the actual build.
 
+## Private verification
+
+Start from a clean checkout. Install the [audit and coverage tools](docs/quality.md#public-checks)
+and use the pinned Lab (unset `RETROFLUX_LAB`). Copy `retroflux.local.example.toml`
+to `retroflux.local.toml` if missing. Check existing configurations too:
+`paths.candidate` must point to `target/release/libretroflux_nes_libretro.dylib`
+(`.so` on Linux), not a stale debug build. Lab uses the configured path; the
+build does not rewrite it. Supply the trusted pinned reference and restore the
+[private frozen workspaces](suites/gameplay/README.md#replay-offline).
+Missing inputs block verification. Do not regenerate them or change pins.
+
+`mise run release:check` runs `check`, `doctor:public`, `audit`, `coverage`
+and `verify:full` in order. It does not publish or run the separate
+[conformance check](#check-the-actual-export). For diagnosis:
+
+- `mise run build:export` then `mise run doctor` checks local acceptance inputs.
+- `mise run verify` builds and compares all 50 NTSC routes and 7 TAS movies.
+- `mise run verify:tas` builds and compares just the 7 movies.
+- `mise run verify:full` builds, runs the local doctor, verifies acceptance,
+  then checks reset and state restore across both acceptance suites. Neither
+  contains a battery cartridge. Run the separate [battery compatibility
+  check](suites/gameplay/README.md#battery-compatibility) for real save RAM.
+
 ## Qualification gates
 
-- Run `mise run release:check` on a clean checkout with authorized local
-  inputs. Record the commit, SDK pin, toolchain, lock hashes, conformance,
+- Record the commit, SDK pin, toolchain, lock hashes, counts, conformance,
   frozen replay and lifecycle results; report skips and first differences.
+  Use the [replay commands](suites/gameplay/README.md#replay-offline) to isolate a case.
 - The manual [export preflight](.github/workflows/export-builds.yml) checks
   architecture and symbols only: Windows x86-64, Linux x86-64, macOS ARM64
-  and Android arm64-v8a. It does not upload or publish. Test the same packaged
-  binary in Retroflux and RetroArch on each desktop, plus RetroArch on Android.
+  and Android arm64-v8a. It skips Linux ARMv7 and does not upload or publish.
+  Test the same packaged binary in Retroflux and RetroArch on each desktop,
+  plus RetroArch on Android.
   Verify controls, audio, geometry, reset, saves and state reload.
 - Use `retroflux_nes_libretro` plus `.dll`, `.so` or `.dylib` for desktop
   distribution and `retroflux_nes_libretro_android.so` for Android. Pair with
   reviewed metadata. Include checksums, notices, license and complete
   corresponding source with pinned dependencies and build instructions.
-  Require explicit approval before tagging or publishing.
+  Require explicit approval before tagging or publishing: pushing a stable
+  `vX.Y.Z` tag triggers publication. Manual dispatch defaults to verification
+  without publishing.
 
 The core is [GPL-2.0-only](LICENSE). Preserve the starter's MIT notice
 and include all required SDK, libretro and dependency notices. Review

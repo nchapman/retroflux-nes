@@ -16,6 +16,21 @@ encoder. `tests/persistence.rs` checks native/export checkpoint bytes and
 live host saves independently, alongside the configured and default probes.
 `mise run check` also runs the diagnostic and benchmark example tests.
 
+## Audio qualification
+
+- **Hardware fidelity.** Keep the reference mix for compatibility checks. Do not treat either the reference or the band-limited output as a measurement of a particular console or RF path. Independent hardware captures are still needed.
+- **Signal integrity.** In `src/apu.rs` check rejection of foldback without muting treble and rounding at both filter stages. Compare each audio mode with its own baseline; the enhanced mix intentionally differs.
+- **Playback quality.** Capture the 48,000 Hz guest output before host conversion. Check queue depth, underruns, drops and latency separately on desktop and handheld. Level-matched listening during pause, resume and rate changes is still needed.
+
+For an output-preserving change require identical sample counts, PCM digests
+and restored output, and no new steady-state allocations. The historical
+[paired calibration](https://github.com/nchapman/retroflux/blob/c3f47c0b7dec7b9ec516ce0c4f8c6b4bda75ba4e/docs/dsp.md#post-review-calibration)
+measured 49,479 ns p95 per synthetic frame on `nrom/render`.
+Use that result as a reference, not a portable time limit. Recalibrate with
+identical builds on the test host, then alternate base and candidate.
+Investigate repeatable slowdowns outside the same-build noise on each
+workload. Record intentional sound changes against a separate audio baseline.
+
 ## Public checks
 
 Start with `mise run check`. The two lint reviews, `mise run lint:strict`

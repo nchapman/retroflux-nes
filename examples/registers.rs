@@ -34,7 +34,7 @@ fn replay(row: &Route) -> Result<Rows, CoreError> {
     let mut audio = AudioCount::default();
     let mut av = LatestAv::default();
     let (result, rows) = registers::capture(|| -> Result<(), CoreError> {
-        for _ in 0..movie.frames {
+        for _ in 0..movie.frames() {
             let mut input = Frame(movie.read_frame()?);
             let mut host = Host {
                 input: &mut input,

@@ -136,11 +136,11 @@ sh tools/lab.sh suite workload --suite ntsc --case CASE_ID --json |
   mise run bench:compare -- --base HEAD --workload - --pairs 4 --timeout 600 --json
 ```
 
-The [driver](../tools/bench_compare.py) executes both revisions. Use Python
-3, Git and tar on an idle machine. The same [example](../examples/bench.rs)
-is built in separate release directories. The base must already pin a
-compatible SDK benchmark API and support the reference mixer option. The driver alternates order and reports
-median paired change (negative is faster), frame percentiles and slowest
+Lab’s `bench-compare` executes both revisions. Use Python 3.9+, Git and tar
+on an idle machine. The same [example](../examples/bench.rs) and both
+`examples/compat/` modules are built in separate release directories. The base
+must pin a compatible SDK benchmark API and support the reference mixer option.
+The driver alternates order and reports median paired change (negative is faster), frame percentiles and slowest
 windows. Synthetic NROM cases warm up for 30 steps and time 600 more;
 recordings time every step from power-on. Replay accepts filtered NTSC
 workloads with the register runner's limits, ZIP selection and mixer.

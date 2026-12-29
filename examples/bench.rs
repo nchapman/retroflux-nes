@@ -1,4 +1,4 @@
-//! Native SDK throughput, not a hardware correctness test. See tools/bench_compare.py.
+//! Native SDK throughput, not a hardware correctness test. See `mise run bench:compare`.
 #[path = "compat/bench.rs"]
 mod benchmark;
 mod compat;

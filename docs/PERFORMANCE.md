@@ -148,19 +148,22 @@ preflight and gameplay verification above, use the pinned Lab (unset
 
 ```sh
 mise run profile -- --suite ntsc --case super-mario-bros --first 721 --frames 120 \
-  --output target/profiles/mario/capture.json
-mise run lab -- profile report --input target/profiles/mario/capture.json \
-  --output target/profiles/mario/report.json --html target/profiles/mario/index.html
+  --output target/profiles/mario
 mise run lab -- profile breakdown --input target/profiles/mario/capture.json \
   --counter dist.ppu.background_row.reuse
 ```
 
-The task uses the pinned Lab to verify and export the workload from
-`retroflux.local.toml`. The offline analyzer does not load either core or
-need the frozen inputs. Keep the capture and generated report private and use
-new output paths. `--suite tas` selects the frozen movies. Omit `--case` for a
-suite map, `--first` to start at frame 1, or `--frames` to run through each
-selected route's end. `--trials` defaults to 3.
+The task runs the pinned Lab’s `profile capture` with `retroflux.local.toml`
+and the NES positional protocol. Lab writes `capture.json`, `report.json`,
+`report.md` and `index.html` into a new private `--output` **directory**.
+Add `--base HEAD` to pair with a trusted compatible revision (both execute
+native code), or `--sample` on a single `--case` for stacks with macOS
+`sample` or Linux `perf`. Increase `--repeat` for short windows. The offline
+analyzer does not load either core or need the frozen inputs.
+
+`--suite tas` selects the frozen movies instead of the default `ntsc`.
+Omit `--case` for a suite map, `--first` to start at frame 1, or `--frames`
+to run through each selected route's end. `--trials` defaults to 3.
 
 Each trial starts at power-on and replays any pre-roll. Only native SDK
 steps in the selected interval are timed, using counting sinks, in a

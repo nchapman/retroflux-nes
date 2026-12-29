@@ -1,6 +1,6 @@
 //! Capture one release timing or counter pass over a verified Lab workload.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::ops::Range;
 #[cfg(not(feature = "profile"))]
 use std::time::Instant;
@@ -87,18 +87,132 @@ fn observe(
     return Ok(json!({"counters": counters}));
 }
 
-fn main() -> Result<(), CoreError> {
-    let mut args = std::env::args().skip(1);
-    let first: usize = args
-        .next()
-        .ok_or("usage: profile FIRST [FRAMES]")?
-        .parse()?;
-    let frames = args.next().map(|n| n.parse()).transpose()?;
-    if args.next().is_some() {
-        return Err("usage: profile FIRST [FRAMES]".into());
+// Lab uses positional windows for ordinary passes and a two-line handshake for sampling.
+fn arguments(args: &[&str]) -> Result<(usize, Option<usize>, Option<usize>), CoreError> {
+    match args {
+        [first] => Ok((first.parse()?, None, None)),
+        [first, frames] => Ok((first.parse()?, Some(frames.parse()?), None)),
+        [
+            "--mode",
+            "sample",
+            "--first",
+            first,
+            "--repeat",
+            repeat,
+            rest @ ..,
+        ] if !cfg!(feature = "profile") => {
+            let frames = match rest {
+                [] => None,
+                ["--frames", n] => Some(n.parse()?),
+                _ => return Err("expected optional --frames N".into()),
+            };
+            let repeat = repeat.parse()?;
+            if !(1..=1000).contains(&repeat) {
+                return Err("expected 1-1000 sample repetitions".into());
+            }
+            Ok((first.parse()?, frames, Some(repeat)))
+        }
+        _ => Err("expected FIRST [FRAMES] or Lab sample arguments".into()),
     }
-    let routes = compat::read(io::stdin().lock(), LIMITS)?;
-    let mut out = io::stdout().lock();
+}
+
+#[test]
+fn sample_arguments_match_lab_protocol() {
+    let mut args = vec!["--mode", "sample", "--first", "2", "--repeat", "3"];
+    if cfg!(feature = "profile") {
+        assert!(arguments(&args).is_err());
+    } else {
+        assert_eq!(arguments(&args).unwrap(), (2, None, Some(3)));
+        args.extend(["--frames", "4"]);
+        assert_eq!(arguments(&args).unwrap(), (2, Some(4), Some(3)));
+    }
+    args[5] = "0";
+    assert!(arguments(&args).is_err());
+}
+
+struct Player {
+    session: NativeSession<Core>,
+    video: VideoCount,
+    audio: AudioCount,
+    av: LatestAv,
+}
+
+impl Player {
+    fn step(&mut self, mut input: Frame) -> Result<(), CoreError> {
+        let mut host = std::hint::black_box(Host {
+            input: &mut input,
+            video: &mut self.video,
+            audio: &mut self.audio,
+            av: &mut self.av,
+        });
+        if self.session.step(&mut host)? != Step::Continue {
+            return Err("unexpected shutdown during sampling".into());
+        }
+        Ok(())
+    }
+}
+
+// Lab recognizes this non-generic symbol even without a Rust demangler.
+#[inline(never)]
+fn profile_window(player: &mut Player, frames: &[Frame]) -> Result<(), CoreError> {
+    for &frame in frames {
+        player.step(frame)?;
+    }
+    Ok(())
+}
+
+fn sample(
+    stdin: &mut impl BufRead,
+    content: Content<'_>,
+    frames: &[Frame],
+    skip: usize,
+    repeat: usize,
+) -> Result<(), CoreError> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "READY")?;
+    stdout.flush()?;
+    if stdin.fill_buf()?.first() != Some(&b'\n') {
+        return Err("missing sampler acknowledgement".into());
+    }
+    for _ in 0..repeat {
+        let mut player = Player {
+            session: NativeSession::<Core>::load_with_options(content, compat::OPTIONS)?,
+            video: VideoCount::default(),
+            audio: AudioCount::default(),
+            av: LatestAv::default(),
+        };
+        for &frame in &frames[..skip] {
+            player.step(frame)?;
+        }
+        profile_window(&mut player, &frames[skip..])?;
+    }
+    writeln!(stdout, "DONE")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn main() -> Result<(), CoreError> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (first, frames, repeat) = arguments(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let mut stdin = io::stdin().lock();
+    let routes = if repeat.is_some() {
+        // Leave the sampler's acknowledgement on stdin for the READY handshake.
+        let mut line = Vec::new();
+        stdin
+            .by_ref()
+            .take(LIMITS.max_json + 1)
+            .read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Err("missing sample workload line".into());
+        }
+        let routes = compat::read(&line[..], LIMITS)?;
+        if routes.len() != 1 {
+            return Err("sample requires one route".into());
+        }
+        routes
+    } else {
+        compat::read(&mut stdin, LIMITS)?
+    };
     for route in routes {
         if route.mode != "ntsc" || route.group != "acceptance" {
             return Err("expected NTSC acceptance workload".into());
@@ -107,6 +221,15 @@ fn main() -> Result<(), CoreError> {
         let (rom, script) = route.load(|path| retroflux_libretro::read_zip_member(path, &[]))?;
         let name = format!("{}/{}", route.suite, route.id);
         let content = Content::Bytes(&rom);
+        if let Some(repeat) = repeat {
+            return sample(
+                &mut stdin,
+                content,
+                &script[..range.end],
+                range.start,
+                repeat,
+            );
+        }
         let mut row = observe(content, &script, range)?;
         let digest = bench::replay_digest::<Reference>(&name, content, &script)?;
         row["digest"] = digest.into();
@@ -114,6 +237,7 @@ fn main() -> Result<(), CoreError> {
         row["content_id"] = route.content_id.into();
         row["recording_checksum"] = route.recording_checksum.into();
         row["first"] = first.into();
+        let mut out = io::stdout().lock();
         serde_json::to_writer(&mut out, &row)?;
         writeln!(out)?;
     }

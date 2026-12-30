@@ -2,13 +2,11 @@
 
 use std::io::{self, BufRead, Write};
 use std::ops::Range;
-#[cfg(not(feature = "profile"))]
-use std::time::Instant;
 
 mod compat;
 use native_retroflux_nes::Core;
 use retroflux_recording::Frame;
-use retroflux_sdk::{CoreError, Load, Step};
+use retroflux_sdk::{CoreError, Load};
 use retroflux_test_host::profile as worker;
 use retroflux_test_host::{CountingHost, TestHost, bench, workload::Limits};
 use serde_json::{Value, json};
@@ -25,40 +23,18 @@ fn observe(load: Load<'_>, script: &[Frame], range: Range<usize>) -> Result<Valu
     use native_retroflux_nes::profile;
 
     let mut player = TestHost::<Core>::load_counting(load)?;
+    worker::advance(&mut player, &script[..range.start])?;
+    let frames = &script[range];
     #[cfg(not(feature = "profile"))]
-    let mut ns = Vec::with_capacity(range.len());
+    return Ok(json!({"ns": worker::timings(&mut player, frames)?}));
     #[cfg(feature = "profile")]
-    let mut counters: std::collections::BTreeMap<_, Vec<u64>> = profile::take()
-        .map(|(name, _)| (name, Vec::with_capacity(range.len())))
-        .collect();
-    for (i, mut input) in script[..range.end].iter().copied().enumerate() {
-        let (session, host) = player.parts_with_input(&mut input);
-        let mut host = std::hint::black_box(host);
-        #[cfg(not(feature = "profile"))]
-        let start = range.contains(&i).then(Instant::now);
-        #[cfg(feature = "profile")]
-        if i == range.start {
-            let _ = profile::take(); // Discard pre-roll.
-        }
-        let step = session.step(&mut host)?;
-        #[cfg(not(feature = "profile"))]
-        if let Some(start) = start {
-            ns.push(start.elapsed().as_nanos().max(1));
-        }
-        if step != Step::Continue {
-            return Err(format!("unexpected shutdown at frame {}", i + 1).into());
-        }
-        #[cfg(feature = "profile")]
-        if range.contains(&i) {
-            for (name, count) in profile::take() {
-                counters.get_mut(name).ok_or("unknown counter")?.push(count);
-            }
-        }
+    {
+        let _ = profile::take(); // Discard load and pre-roll.
+        let series = worker::counters(&mut player, frames, worker::MAX_CELLS, |session, host| {
+            Ok((session.step(host)?, profile::take()))
+        })?;
+        Ok(json!({"counters": series}))
     }
-    #[cfg(not(feature = "profile"))]
-    return Ok(json!({"ns": ns}));
-    #[cfg(feature = "profile")]
-    return Ok(json!({"counters": counters}));
 }
 
 // Lab uses positional windows for ordinary passes and a two-line handshake for sampling.
@@ -82,21 +58,10 @@ fn sample_arguments_match_lab_protocol() {
 
 type Player = CountingHost<Core>;
 
-fn sample_step(player: &mut Player, mut input: Frame) -> Result<(), CoreError> {
-    let (session, host) = player.parts_with_input(&mut input);
-    if session.step(&mut std::hint::black_box(host))? != Step::Continue {
-        return Err("unexpected shutdown during sampling".into());
-    }
-    Ok(())
-}
-
 // Lab recognizes this non-generic symbol even without a Rust demangler.
 #[inline(never)]
 fn profile_window(player: &mut Player, frames: &[Frame]) -> Result<(), CoreError> {
-    for &frame in frames {
-        sample_step(player, frame)?;
-    }
-    Ok(())
+    std::hint::black_box(worker::advance(player, frames))
 }
 
 fn sample(
@@ -108,9 +73,7 @@ fn sample(
 ) -> Result<(), CoreError> {
     worker::sample(stdin, io::stdout().lock(), repeat, frames.len(), |_| {
         let mut player = TestHost::<Core>::load_counting(load)?;
-        for &frame in &frames[..skip] {
-            sample_step(&mut player, frame)?;
-        }
+        worker::advance(&mut player, &frames[..skip])?;
         profile_window(&mut player, &frames[skip..])
     })
 }

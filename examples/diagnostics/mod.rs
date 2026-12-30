@@ -14,15 +14,20 @@ pub const PLANS: &[(&str, &str, &str)] = &[
         MODE,
         include_str!("../../suites/gameplay/acceptance/tas.json"),
     ),
+    (
+        "shared-nes",
+        MODE,
+        include_str!("../../suites/gameplay/acceptance/shared-nes.json"),
+    ),
 ];
-pub const MAX_JSON: u64 = 256 * 1024;
+pub const MAX_JSON: u64 = 512 * 1024;
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 
 pub const LIMITS: Limits = Limits {
     max_json: MAX_JSON,
     max_file: MAX_FILE,
     max_content: MAX_FILE,
-    max_frames: 500_000,
+    max_frames: 750_000,
 };
 
 #[cfg(test)]

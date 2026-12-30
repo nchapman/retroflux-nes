@@ -61,17 +61,18 @@ fn main() -> Result<(), CoreError> {
         return Err("usage: bench [--workload]".into());
     }
     let limits = Limits {
-        max_json: 256 * 1024,
+        max_json: 512 * 1024,
         max_file: 64 << 20,
         max_content: 64 << 20,
-        max_frames: 500_000,
+        max_frames: 750_000,
     };
     let routes = compat::read(std::io::stdin().lock(), limits)?;
     for route in routes {
         if route.mode != "ntsc" {
             return Err("expected NTSC workload".into());
         }
-        let (rom, frames) = route.load(|path| retroflux_libretro::read_zip_member(path, &[]))?;
+        let (rom, frames) =
+            route.load(|path| retroflux_libretro::read_archive_member(path, &[]))?;
         let name = format!("{}/{}", route.suite, route.id);
         bench::run::<Reference>(&name, Content::Bytes(&rom), Inputs::Replay(&frames))?.print()?;
     }

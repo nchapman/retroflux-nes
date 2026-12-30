@@ -13,7 +13,7 @@ fn final_input_reaches_each_machine_and_combined_totals_omit_paths() {
     let report = report(input.as_bytes()).unwrap();
     assert!(!report.to_string().contains("fixture."));
     let routes = report["routes"].as_array().unwrap();
-    assert_eq!(routes.len(), 57);
+    assert_eq!(routes.len(), 157);
     assert_eq!(report["defaults"]["retroflux_nes_audio"], "bandlimited");
     let reads = |entry: &Value| {
         entry["registers"]
@@ -78,7 +78,7 @@ fn rejects_partial_duplicate_and_unsupported_workloads() {
         ("group", json!("diagnostics")),
         ("mode", json!("unknown")),
         ("frames", json!(0)),
-        ("frames", json!(500_000)),
+        ("frames", json!(LIMITS.max_frames)),
         ("candidate_options", json!(["other=1"])),
         (
             "candidate_options",

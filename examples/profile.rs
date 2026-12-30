@@ -17,10 +17,10 @@ use retroflux_test_host::{AudioCount, LatestAv, VideoCount, bench, workload::Lim
 use serde_json::{Value, json};
 
 const LIMITS: Limits = Limits {
-    max_json: 256 * 1024,
+    max_json: 512 * 1024,
     max_file: 64 << 20,
     max_content: 64 << 20,
-    max_frames: 500_000,
+    max_frames: 750_000,
 };
 
 fn window(total: usize, first: usize, frames: Option<usize>) -> Result<Range<usize>, CoreError> {
@@ -218,7 +218,8 @@ fn main() -> Result<(), CoreError> {
             return Err("expected NTSC acceptance workload".into());
         }
         let range = window(route.frames.try_into()?, first, frames)?;
-        let (rom, script) = route.load(|path| retroflux_libretro::read_zip_member(path, &[]))?;
+        let (rom, script) =
+            route.load(|path| retroflux_libretro::read_archive_member(path, &[]))?;
         let name = format!("{}/{}", route.suite, route.id);
         let content = Content::Bytes(&rom);
         if let Some(repeat) = repeat {

@@ -28,6 +28,13 @@ plan = "suites/gameplay/acceptance/tas.json"
 workspace = "gameplay/tas"
 pins = "suites/gameplay/acceptance/tas.sha256"
 
+[suites.shared-nes]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/shared-nes.json"
+workspace = "gameplay/shared-nes"
+pins = "suites/gameplay/acceptance/shared-nes.sha256"
+
 [suites.battery]
 mode = "ntsc"
 group = "compatibility"

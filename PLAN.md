@@ -3,7 +3,8 @@
 Build one deterministic Rust NES machine. The first target is **Super Mario
 Bros. from power-on through frame 1,920**, not a complete CPU in isolation or
 50 games that merely boot. Frame 780 (Mario on a pipe) is a visual checkpoint,
-not the pass criterion. Match the [AI routes](suites/gameplay/acceptance/ntsc.json)
+not the pass criterion. Match the [AI routes](suites/gameplay/acceptance/ntsc.json),
+[shared gameplay](suites/gameplay/acceptance/shared-nes.json)
 and [imported movies](suites/gameplay/acceptance/tas.json) on video, audio,
 AV settings and termination at every step.
 
@@ -95,7 +96,7 @@ until the last stage. Check the effective configuration in each lock.
 | 4. MMC3 (4) | Bank layout, rendering conditions and IRQ timing. Test scanline splits against actual fetches. | 49 |
 | 5. MMC5 (5) | Isolate extended mapping, fetch-dependent graphics, IRQ and expansion audio work. Validate Castlevania III. | 50 |
 
-No frozen header advertises battery storage. Test persistence separately with
+No original `ntsc` header advertises battery storage. Test persistence separately with
 synthetic fixtures. PAL, disk systems, extra peripherals and unrepresented
 boards are outside this milestone. No game-specific execution shortcuts.
 

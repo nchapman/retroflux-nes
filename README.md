@@ -76,13 +76,14 @@ retroflux run --core target/release/libretroflux_nes_libretro.dylib --headless -
 ## Release preflight
 
 Public tests don't establish gameplay parity. The private acceptance suites
-compare 50 short NTSC routes and 7 TAS movies against pinned FCEUmm using
+compare 50 original NTSC routes, 7 TAS movies and 100 [shared-nes routes](suites/gameplay/README.md#shared-gameplay)
+against pinned FCEUmm. `mise run verify` checks all 157 cases using
 `reference` audio, not the new playback default. List the suites with
 `mise run lab -- suite list`.
 
 Follow [private verification](RELEASE.md#private-verification) to configure
 `paths.candidate` and run `mise run release:check` without publishing.
-Neither acceptance suite covers battery saves. Run the [battery compatibility
+Acceptance replay does not test save persistence. Run the [battery compatibility
 check](suites/gameplay/README.md#battery-compatibility) separately.
 For timing after correctness checks, see [benchmarks](docs/PERFORMANCE.md).
 

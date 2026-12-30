@@ -32,7 +32,7 @@ fn report(input: impl Read, offset: u64, through: u64) -> Result<Value, CoreErro
     if !(1..=route.frames).contains(&through) {
         return Err("through frame outside recording".into());
     }
-    let (rom, mut movie) = route.open(|path| retroflux_libretro::read_zip_member(path, &[]))?;
+    let (rom, mut movie) = route.open(|path| retroflux_libretro::read_archive_member(path, &[]))?;
     let mut session =
         NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
     let target = session

@@ -27,7 +27,7 @@ fn workload(input: impl Read) -> Result<Vec<Route>, CoreError> {
 }
 
 fn replay(row: &Route) -> Result<Rows, CoreError> {
-    let (rom, mut movie) = row.open(|path| retroflux_libretro::read_zip_member(path, &[]))?;
+    let (rom, mut movie) = row.open(|path| retroflux_libretro::read_archive_member(path, &[]))?;
     let mut session =
         NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
     let mut video = VideoCount::default();

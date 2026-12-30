@@ -81,9 +81,9 @@ reference audio and reject any other overrides. Register reports list the
 actual SDK defaults and effective per-route overrides. No reference core,
 new recordings, external saves or decision server. Keep reports private:
 they include case and input identities. Use only successful output. The
-runner rejects incomplete rosters, workloads over 256 KiB
-and groups over 500,000 steps. Use trusted, immutable files: the runner
-preflights file sizes (64 MiB each) and limits ROMs to 64 MiB. Lab's ZIP
+runner rejects incomplete rosters, workloads over 512 KiB
+and groups over 750,000 steps. Use trusted, immutable files: the runner
+preflights file sizes (64 MiB each) and limits ROMs to 64 MiB. Lab's archive
 and recording readers reopen paths; don't modify inputs during verification
 or replay.
 
@@ -93,7 +93,7 @@ stores and OAM DMA source reads in range and writes to `$2004`. During
 capture, status polling and RAM-to-OAM transfers take the individual bus
 paths instead of folding the reads or writes. Excludes instruction bytes,
 renderer traffic, cartridge registers and internal updates. The acceptance
-group includes both the NTSC and TAS suites.
+group includes `ntsc`, `tas` and `shared-nes`.
 
 In `retroflux-nes.register-coverage.v1`, each route lists sorted numeric
 addresses. `io.registers` combines all routes. Each direction has a `count`
@@ -148,7 +148,7 @@ must pin a compatible SDK benchmark API and support the reference mixer option.
 The driver alternates order and reports median paired change (negative is faster), frame percentiles and slowest
 windows. Synthetic NROM cases warm up for 30 steps and time 600 more;
 recordings time every step from power-on. Replay accepts filtered NTSC
-workloads with the register runner's limits, ZIP selection and mixer.
+workloads with the register runner's limits, archive selection and mixer.
 Synthetic cases also select reference audio to keep historical digests
 comparable. These timings do not measure the band-limited default.
 

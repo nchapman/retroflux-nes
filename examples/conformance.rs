@@ -25,7 +25,7 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use native_retroflux_nes::Core;
-    use retroflux_sdk::{Button, Content, Step, StereoSample};
+    use retroflux_sdk::{Button, Content, Load, Step, StereoSample};
     use retroflux_test_host::TestHost;
 
     #[test]
@@ -34,9 +34,12 @@ mod tests {
 
         let rom = fixture::counter_rom();
         let frames = [Frame::default(); 20];
-        let checks = Checks::<Core>::new(Content::Bytes(&rom), &frames).with_state();
-        checks.rejects_corruption(5, |bytes| bytes[0] ^= 1).unwrap();
-        checks.restore_with_newer_persistence(5, 15).unwrap();
+        let load = Load::content(Content::Bytes(&rom));
+        for boot in [load, load.options(&[("retroflux_nes_audio", "reference")])] {
+            let checks = Checks::<Core>::new(boot, &frames).with_state();
+            checks.rejects_corruption(5, |bytes| bytes[0] ^= 1).unwrap();
+            checks.restore_with_newer_persistence(5, 15).unwrap();
+        }
     }
 
     #[test]

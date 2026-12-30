@@ -56,9 +56,9 @@ impl ObservedEmulator<Watch> for Core {
 mod tests {
     use super::*;
     use retroflux_compare::capture::Capture;
-    use retroflux_core::Session;
     use retroflux_recording::Frame;
     use retroflux_sdk::{Content, NativeSession};
+    use retroflux_test_host::TestHost;
 
     fn probe() -> Vec<u8> {
         let mut rom = vec![0; 16 + 0x4000];
@@ -184,9 +184,9 @@ mod tests {
         // INC $0812; JMP $8003. RAM powers on at $ff.
         rom[16..22].copy_from_slice(&[0xee, 0x12, 0x08, 0x4c, 3, 0x80]);
         let step = |watch: &mut Watch| {
-            let mut session = NativeSession::<Core>::load(Content::Bytes(&rom)).unwrap();
-            let mut host = Capture::default();
-            session.step_observed(&mut host.host(&mut Frame::default()), watch)
+            let mut host = TestHost::<Core>::load_counting(Content::Bytes(&rom)).unwrap();
+            let (session, mut services) = host.parts();
+            session.step_observed(&mut services, watch)
         };
         let mut watch = Watch::new(RAM.location(0x12).unwrap());
         assert_eq!(step(&mut watch).unwrap(), Step::Continue);
@@ -206,13 +206,11 @@ mod tests {
 
     #[test]
     fn hardware_interrupt_stack_stores_do_not_inherit_a_pc() {
-        let mut session = NativeSession::<Core>::load(Content::Bytes(&probe())).unwrap();
-        let mut host = Capture::default();
+        let mut host = TestHost::<Core>::load_counting(Content::Bytes(&probe())).unwrap();
+        let (session, mut services) = host.parts();
         let mut watch = Watch::new(RAM.location(0x1fd).unwrap());
         for _ in 0..7 {
-            session
-                .step_observed(&mut host.host(&mut Frame::default()), &mut watch)
-                .unwrap();
+            session.step_observed(&mut services, &mut watch).unwrap();
         }
         assert_eq!(watch.last_store().unwrap().pc, None);
     }

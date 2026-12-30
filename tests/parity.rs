@@ -6,8 +6,9 @@
 
 mod support;
 
-use retroflux_core::{SaveRam, SaveState};
-use retroflux_libretro::MemoryRegion;
+use native_retroflux_nes::SnapshotError;
+use retroflux_libretro::{CoreError, MemoryRegion};
+use retroflux_sdk::host::{SaveRam, SaveState};
 use std::collections::HashSet;
 use support::parity::{Parity, pads};
 
@@ -111,26 +112,44 @@ fn export_matches_native_through_input_reset_snapshots_and_battery() {
     p.frames(161, 1);
     assert_eq!(p.counter(), 0, "the count wraps");
 
+    check_atomic_rejection(&mut p, checkpoint);
+}
+
+fn check_atomic_rejection(p: &mut Parity, checkpoint: Vec<u8>) {
     // A late decode error leaves the native session in lockstep with the
     // untouched export, including the next frame's inputs and battery writes.
     let live = p.native.capture_state().unwrap();
+    let battery = p.native.save_ram().unwrap();
     let mut malformed = checkpoint.clone();
     *malformed.last_mut().unwrap() = 2; // invalid frame_done flag
-    assert!(p.native.restore_state(&malformed).is_err());
+    let error = p.native.restore_state(&malformed).unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&SnapshotError::Value("flag")));
     let mut trailing = live.clone();
     trailing.push(0);
     assert!(p.native.restore_state(&trailing).is_err());
     assert!(p.native.capture_state().unwrap() == live);
+    assert!(p.native.save_ram().unwrap() == battery);
     p.frame(pads(162));
     assert_eq!(p.counter(), 1);
 
-    // The generic libretro loader stops on rejection even for atomic cores.
-    // tools/export-host/tests/restore.rs checks continuation via the raw ABI.
+    // Now use the native side as the untouched control. Check both a late
+    // decoder refusal and a bad header before running another frame.
+    let live = p.native.capture_state().unwrap();
+    let battery = p.native.save_ram().unwrap();
     let mut foreign = checkpoint;
     foreign[0] = 0;
-    assert!(
+    for damaged in [&malformed, &foreign] {
+        assert!(matches!(
+            p.session.restore_state(&mut p.exported.host(), damaged),
+            Err(CoreError::SaveState("retro_unserialize failed"))
+        ));
+        assert!(p.session.capture_state(&mut p.exported.host()).unwrap() == live);
+        let mut actual = vec![0; battery.len()];
         p.session
-            .restore_state(&mut p.exported.host(), &foreign)
-            .is_err()
-    );
+            .read_save_ram(&mut p.exported.host(), &mut actual)
+            .unwrap();
+        assert!(actual == battery);
+    }
+    p.frame(pads(163));
+    assert_eq!(p.counter(), 2);
 }

@@ -5,14 +5,12 @@ use super::{TestDir, build_export};
 use std::fs;
 
 use native_retroflux_nes::Core;
-use retroflux_audio::AudioRecorder;
-use retroflux_core::{Host, SaveRam, Step};
 use retroflux_input::ScriptedInput;
 use retroflux_libretro::{Directories, LibretroSession, MemoryRegion};
 use retroflux_runtime::{AvHistory, run_steps};
-use retroflux_sdk::{Button, Content};
-use retroflux_test_host::TestHost;
-use retroflux_video::FrameRecorder;
+use retroflux_sdk::host::{Host, SaveRam};
+use retroflux_sdk::{Button, Content, Load, Step};
+use retroflux_test_host::{AudioRecorder, FrameRecorder, TestHost};
 
 /// Pad bytes that change every frame, as the NES reads them (A in bit 0).
 pub fn pads(frame: usize) -> [u8; 2] {
@@ -84,7 +82,8 @@ impl Parity {
             system: temp.0.join("system"),
             save: temp.0.join("save"),
         };
-        let native = TestHost::<Core>::load_with_options(Content::Bytes(&rom), choices).unwrap();
+        let native =
+            TestHost::<Core>::load(Load::content(Content::Bytes(&rom)).options(choices)).unwrap();
         let mut exported = Capture::default();
         let core = retroflux_nes_export_host::open(&library).unwrap();
         let preferences = choices

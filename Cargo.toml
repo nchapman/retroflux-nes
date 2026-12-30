@@ -3,17 +3,14 @@ members = ["libretro", "tools/export-host"]
 resolver = "3"
 
 [workspace.dependencies]
-retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-runtime = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-video = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985", default-features = false }
-retroflux-audio = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
-retroflux-input = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
+retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-runtime = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
+retroflux-input = { default-features = false, git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
 
 [workspace.package]
 version = "0.3.0"
@@ -39,8 +36,8 @@ watch = ["dep:retroflux-trace"]
 [dependencies]
 retroflux-cpu.workspace = true
 retroflux-dsp.workspace = true
-retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985", optional = true }
-retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
+retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a", optional = true }
+retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
 retroflux-sdk.workspace = true
 
 [[example]]
@@ -53,17 +50,14 @@ required-features = ["watch"]
 
 [dev-dependencies]
 retroflux-cpu = { workspace = true, features = ["record"] }
-retroflux-compare = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
+retroflux-compare = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
 blake3 = "1.8"
-retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "655818ac76ba708111c8a20aeb2397050bbb9985" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "7a420b039e894439bbb07da92de230f6a24feb1a" }
 serde_json = "1"
 tempfile = "3"
 retroflux-test-host.workspace = true
 retroflux-libretro.workspace = true
-retroflux-core.workspace = true
 retroflux-runtime.workspace = true
-retroflux-video.workspace = true
-retroflux-audio.workspace = true
 retroflux-input.workspace = true
 retroflux-nes-export-host = { path = "tools/export-host" }
 

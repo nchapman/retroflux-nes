@@ -1,9 +1,7 @@
 use native_retroflux_nes::Core;
-use retroflux_audio::AudioRecorder;
-use retroflux_core::{AvInfo, AvSink};
-use retroflux_sdk::{Content, NativeSession};
-use retroflux_test_host::TestHost;
-use retroflux_video::FrameRecorder;
+use retroflux_sdk::host::AvSink;
+use retroflux_sdk::{AvInfo, Content, Load, NativeSession};
+use retroflux_test_host::{AudioRecorder, FrameRecorder, TestHost};
 
 /// Build a minimal NROM image whose reset code writes a palette entry, enables
 /// background + sprites, and spins. NMI/IRQ vector to an RTI.
@@ -50,14 +48,16 @@ fn rejects_garbage() {
 
 #[test]
 fn unsupported_mapper_reports_header_and_supported_ids() {
-    use retroflux_sdk::Emulator;
-
     let mut rom = tiny_rom();
     rom[6] = 0xb0;
     for (flags, mapper) in [(0, "mapper 11"), (0x08, "mapper 267")] {
         rom[7] = flags;
         rom[8] = 0x31;
-        let error = Core::load(Content::Bytes(&rom)).err().unwrap().to_string();
+        let error = Load::content(Content::Bytes(&rom))
+            .build::<Core>()
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains(mapper), "{error}");
         assert_eq!(error.contains("submapper 3"), flags == 8, "{error}");
         assert!(error.contains("0, 1, 2, 3, 4, 5, 7"), "{error}");
@@ -101,13 +101,10 @@ fn bandlimited_audio_resumes_the_same_pulse_and_rejects_cross_mode_states() {
         0xa9, 0x08, 0x8d, 0x03, 0x40, 0x4c, 0x14, 0x80,
     ]);
     let key = "retroflux_nes_audio";
-    let mut reference =
-        TestHost::<Core>::load_with_options(Content::Bytes(&rom), &[(key, "reference")]).unwrap();
-    let filtered = || {
-        TestHost::<Core>::load_with_options(Content::Bytes(&rom), &[(key, "bandlimited")]).unwrap()
-    };
-    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
-    assert!(host.session().set_option(key, "reference").is_err());
+    let load = Load::content(Content::Bytes(&rom));
+    let mut reference = TestHost::<Core>::load(load.options(&[(key, "reference")])).unwrap();
+    let mut host = TestHost::<Core>::load(load).unwrap();
+    assert!(host.session_mut().set_option(key, "reference").is_err());
     host.run_frames(3).unwrap();
     let state = host.capture_state().unwrap();
     let start = host.audio.samples().len();
@@ -117,7 +114,7 @@ fn bandlimited_audio_resumes_the_same_pulse_and_rejects_cross_mode_states() {
     let expected = pcm(&host);
     assert_eq!(expected.len(), reference.audio.samples().len());
     assert_ne!(expected, pcm(&reference));
-    let mut fresh = filtered();
+    let mut fresh = TestHost::<Core>::load(load.options(&[(key, "bandlimited")])).unwrap();
     fresh.restore_state(&state).unwrap();
     fresh.run_frames(5).unwrap();
     assert_eq!(pcm(&fresh), &expected[start..]);
@@ -160,14 +157,14 @@ fn rejected_live_geometry_keeps_the_previous_mode_until_another_request() {
     );
     host.run_frames(3).unwrap();
     let original = host.session().av_info();
-    host.session()
+    host.session_mut()
         .set_option("retroflux_nes_overscan", "full")
         .unwrap();
     host.run_frames(2).unwrap();
     assert_eq!(host.av.0, 2, "do not retry rejected modes every frame");
     assert_eq!(host.session().av_info(), original);
     assert_eq!(host.video.last_frame().unwrap().height, 224);
-    host.session()
+    host.session_mut()
         .set_option("retroflux_nes_aspect", "square")
         .unwrap();
     host.run_frames(1).unwrap();
@@ -194,7 +191,7 @@ fn core_writes_only_complete_snapshots() {
     use retroflux_sdk::Emulator;
 
     let rom = tiny_rom();
-    let mut core = Core::load(Content::Bytes(&rom)).unwrap();
+    let mut core = Load::content(Content::Bytes(&rom)).build::<Core>().unwrap();
     let size = core.state_bytes();
     for len in [0, size - 1, size + 1] {
         let mut bytes = vec![0xaa; len];
@@ -242,10 +239,11 @@ fn failed_restore_leaves_live_ram_and_the_entire_core_record_untouched() {
     let mut rom = tiny_rom();
     rom[6] |= 2; // battery
     rom[16..21].copy_from_slice(&[0xe6, 0x10, 0x4c, 2, 0x80]);
-    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let load = Load::content(Content::Bytes(&rom));
+    let mut host = TestHost::<Core>::load(load).unwrap();
     host.run_frames(2).unwrap();
     let live = host.capture_state().unwrap();
-    let mut core = Core::load(Content::Bytes(&rom)).unwrap();
+    let mut core = load.build::<Core>().unwrap();
     let mut bad = vec![0; core.state_bytes()];
     core.serialize(&mut bad).unwrap();
     core.unserialize(&live).unwrap();

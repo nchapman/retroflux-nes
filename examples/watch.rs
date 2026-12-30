@@ -1,14 +1,11 @@
 //! Replay one trusted Lab route through a one-based step, watching one RAM byte.
-mod archive;
-
 mod compat;
 mod diagnostics;
 
 use native_retroflux_nes::Core;
-use retroflux_core::Host;
 use retroflux_recording::Frame;
-use retroflux_sdk::{Content, CoreError, InspectMemory, NativeSession, Step};
-use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
+use retroflux_sdk::{CoreError, InspectMemory, Step};
+use retroflux_test_host::TestHost;
 use retroflux_trace::watch::Watch;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -34,28 +31,19 @@ fn report(input: impl Read, offset: u64, through: u64) -> Result<Value, CoreErro
     if !(1..=route.frames).contains(&through) {
         return Err("through frame outside recording".into());
     }
-    let (rom, mut movie) =
-        route.open(|path| archive::read(path, diagnostics::LIMITS.max_content))?;
-    let mut session =
-        NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
-    let target = session
+    let (rom, mut movie) = route.open_member(retroflux_libretro::read_archive_member_exact)?;
+    let mut player = TestHost::<Core>::load_counting(compat::load(&rom))?;
+    let target = player
+        .session()
         .regions()
         .iter()
         .find(|region| region.name == "cpu-ram")
         .and_then(|region| region.location(offset))
         .ok_or("expected physical RAM offset 0..2047")?;
     let mut watch = Watch::new(target);
-    let mut video = VideoCount::default();
-    let mut audio = AudioCount::default();
-    let mut av = LatestAv::default();
     for _ in 0..through {
         let mut input = Frame(movie.read_frame()?);
-        let mut host = Host {
-            input: &mut input,
-            video: &mut video,
-            audio: &mut audio,
-            av: &mut av,
-        };
+        let (session, mut host) = player.parts_with_input(&mut input);
         if session.step_observed(&mut host, &mut watch)? != Step::Continue {
             return Err("unexpected core shutdown".into());
         }
@@ -63,7 +51,7 @@ fn report(input: impl Read, offset: u64, through: u64) -> Result<Value, CoreErro
     Ok(json!({
         "project": diagnostics::PROJECT, "suite":route.suite, "id":route.id, "mode":route.mode,
         "content_id":route.content_id, "recording_checksum":route.recording_checksum,
-        "scope":"committed cpu-ram stores at $0000-$1fff", "value":session.peek(target), "watch":watch.report()
+        "scope":"committed cpu-ram stores at $0000-$1fff", "value":player.session().peek(target), "watch":watch.report()
     }))
 }
 

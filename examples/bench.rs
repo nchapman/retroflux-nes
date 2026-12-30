@@ -1,11 +1,7 @@
 //! Native SDK throughput, not a hardware correctness test. See `mise run bench:compare`.
-mod archive;
-
-#[path = "compat/bench.rs"]
-mod benchmark;
 mod compat;
-use benchmark::Reference;
-use retroflux_sdk::{Content, CoreError};
+use native_retroflux_nes::Core;
+use retroflux_sdk::CoreError;
 use retroflux_test_host::{
     bench::{self, Inputs},
     workload::Limits,
@@ -55,7 +51,7 @@ fn main() -> Result<(), CoreError> {
                 warmup: 30,
                 frames: 600,
             };
-            bench::run::<Reference>(name, Content::Bytes(&rom), inputs)?.print()?;
+            bench::run::<Core>(name, compat::load(&rom), inputs)?.print()?;
         }
         return Ok(());
     }
@@ -73,9 +69,9 @@ fn main() -> Result<(), CoreError> {
         if route.mode != "ntsc" {
             return Err("expected NTSC workload".into());
         }
-        let (rom, frames) = route.load(|path| archive::read(path, limits.max_content))?;
+        let (rom, frames) = route.load_member(retroflux_libretro::read_archive_member_exact)?;
         let name = format!("{}/{}", route.suite, route.id);
-        bench::run::<Reference>(&name, Content::Bytes(&rom), Inputs::Replay(&frames))?.print()?;
+        bench::run::<Core>(&name, compat::load(&rom), Inputs::Replay(&frames))?.print()?;
     }
     Ok(())
 }
@@ -83,9 +79,9 @@ fn main() -> Result<(), CoreError> {
 #[test]
 fn synthetic_cases_have_distinct_repeatable_digests() {
     let digest = |mask| {
-        bench::run::<Reference>(
+        bench::run::<Core>(
             "probe",
-            Content::Bytes(&probe(mask)),
+            compat::load(&probe(mask)),
             Inputs::Synthetic {
                 warmup: 1,
                 frames: 4,
@@ -101,16 +97,15 @@ fn synthetic_cases_have_distinct_repeatable_digests() {
 
 #[test]
 fn benchmark_uses_reference_state_and_battery() {
-    use native_retroflux_nes::Core;
+    use retroflux_sdk::{Content, Load};
     use retroflux_test_host::TestHost;
 
     let mut rom = probe(0x1e);
     rom[6] = 2; // Battery-backed PRG RAM.
-    let content = Content::Bytes(&rom);
-    let mut bench = TestHost::<Reference>::load(content).unwrap();
-    let mut configured =
-        TestHost::<Core>::load_with_options(content, &[("retroflux_nes_audio", "reference")])
-            .unwrap();
+    let mut bench = TestHost::<Core>::load(compat::load(&rom)).unwrap();
+    let reference =
+        Load::content(Content::Bytes(&rom)).options(&[("retroflux_nes_audio", "reference")]);
+    let mut configured = TestHost::<Core>::load(reference).unwrap();
     assert_eq!(bench.session().battery().len(), 8192);
     bench.run_frames(4).unwrap();
     configured.run_frames(4).unwrap();
@@ -122,10 +117,9 @@ fn benchmark_uses_reference_state_and_battery() {
 
 #[test]
 fn indexed_loop_keeps_updating_both_pages() {
-    use native_retroflux_nes::Core;
     use retroflux_test_host::TestHost;
 
-    let mut host = TestHost::<Core>::load(Content::Bytes(&cpu_probe())).unwrap();
+    let mut host = TestHost::<Core>::load(retroflux_sdk::Content::Bytes(&cpu_probe())).unwrap();
     host.run_frames(2).unwrap();
     let before = host.session().system_ram()[0x200..0x300].to_vec();
     host.run_frames(1).unwrap();

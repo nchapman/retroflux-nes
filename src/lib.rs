@@ -32,8 +32,8 @@ pub use snapshot::SnapshotError;
 use machine::Machine;
 use options::{Display, Settings};
 use retroflux_sdk::{
-    AvInfo, Content, CoreError, CoreInfo, CoreOption, Emulator, FrameContext, InputDescriptor,
-    OptionMetadata, Region, Step,
+    AvInfo, CoreError, CoreInfo, CoreOption, Emulator, FrameContext, InputDescriptor, LoadConfig,
+    LoadContent, PixelFormat, Region, Step, Video,
 };
 
 /// The NES core: one deterministic machine behind the SDK.
@@ -60,14 +60,10 @@ impl Core {
         // The host owns the battery: its bytes go in before the frame and come
         // back out after it, so a save restored between frames takes effect at
         // once and a snapshot restore never rolls them back.
-        for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram_mut()) {
-            *byte = cell.get();
-        }
+        frame.copy_save_ram_into(self.machine.save_ram_mut())?;
         self.machine.set_input(pads);
         run(&mut self.machine);
-        for (cell, byte) in frame.save_ram().iter().zip(self.machine.save_ram()) {
-            cell.set(*byte);
-        }
+        frame.copy_save_ram_from(self.machine.save_ram())?;
         frame.present_xrgb8888(
             self.machine.ppu_frame(),
             WIDTH as u32,
@@ -116,17 +112,11 @@ impl Emulator for Core {
     const ATOMIC_RESTORE: bool = true;
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = options::INPUTS;
     const OPTIONS: &'static [CoreOption] = options::OPTIONS;
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[options::AUDIO];
-    const OPTION_METADATA: &'static [OptionMetadata] = options::METADATA;
+    const VIDEO: Video = Video::software(PixelFormat::Xrgb8888);
 
-    fn load(content: Content<'_>) -> Result<Self, CoreError> {
-        Self::load_configured(content, &[])
-    }
-
-    fn load_configured(content: Content<'_>, options: &[(&str, &str)]) -> Result<Self, CoreError> {
-        let bytes = match content {
-            Content::Bytes(b) => b,
-            Content::None => return Err("the NES core requires a cartridge".into()),
+    fn load(content: LoadContent<'_>, config: LoadConfig<'_>) -> Result<Self, CoreError> {
+        let LoadContent::Bytes(bytes) = content else {
+            return Err("the NES core requires a cartridge".into());
         };
         let rom = rom::parse(bytes)?;
         let mut machine = Machine::new(&rom).map_err(|error| -> CoreError {
@@ -137,7 +127,7 @@ impl Emulator for Core {
             }
         })?;
         let mut settings = Settings::default();
-        for &(key, value) in options {
+        for &(key, value) in config.options() {
             settings.set(key, value)?;
         }
         if !settings.reference_audio {
@@ -192,8 +182,9 @@ impl Emulator for Core {
         self.state_bytes
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), CoreError> {
         self.machine.reset();
+        Ok(())
     }
 
     fn serialize(&self, bytes: &mut [u8]) -> Result<(), CoreError> {

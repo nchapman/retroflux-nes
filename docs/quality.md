@@ -83,7 +83,8 @@ new recordings, external saves or decision server. Keep reports private:
 they include case and input identities. Use only successful output. The
 runner rejects incomplete rosters, workloads over 512 KiB
 and groups over 750,000 steps. Use trusted, immutable files: the runner
-preflights file sizes (64 MiB each) and limits ROMs to 64 MiB. Lab's archive
+preflights file sizes (64 MiB each) and limits ROMs to 64 MiB. Archive replay
+requires the exact exported member name and content identity. Lab's archive
 and recording readers reopen paths; don't modify inputs during verification
 or replay.
 

@@ -126,3 +126,28 @@ fn rechecks_open_files_against_exported_identities() {
     fs::write(original["content"].as_str().unwrap(), b"replaced").unwrap();
     assert!(replay(&rows[0]).is_err());
 }
+
+#[test]
+fn replay_requires_the_exported_zstd_member_and_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = fixture(dir.path());
+    let rom = fs::read(dir.path().join("fixture.nes")).unwrap();
+    let path = dir.path().join("fixture.nes.zst");
+    // Single-segment Zstandard frame with one final raw block.
+    let size = u32::try_from(rom.len()).unwrap();
+    let mut frame = b"\x28\xb5\x2f\xfd\xa0".to_vec();
+    frame.extend(size.to_le_bytes());
+    frame.extend(&((size << 3) | 1).to_le_bytes()[..3]);
+    frame.extend(rom);
+    fs::write(&path, &frame).unwrap();
+    data["cases"][0]["content"] = json!(path);
+    data["cases"][0]["zip_member"] = json!("fixture.nes");
+    let rows = workload(data.to_string().as_bytes()).unwrap();
+    assert!(replay(&rows[0]).is_ok());
+    data["cases"][0]["zip_member"] = json!("Fixture.nes");
+    let renamed = workload(data.to_string().as_bytes()).unwrap();
+    assert!(replay(&renamed[0]).is_err());
+    *frame.last_mut().unwrap() ^= 1;
+    fs::write(&path, frame).unwrap();
+    assert!(replay(&rows[0]).is_err());
+}

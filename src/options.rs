@@ -2,9 +2,7 @@
 
 use crate::machine::{FPS, SAMPLE_RATE};
 use crate::ppu::{HEIGHT, LINES, WIDTH};
-use retroflux_sdk::{
-    AvInfo, Button, CoreError, CoreOption, Geometry, InputDescriptor, Joypad, OptionMetadata,
-};
+use retroflux_sdk::{AvInfo, Button, CoreError, CoreOption, Geometry, InputDescriptor, Joypad};
 use std::io::Read;
 
 pub(crate) const AUDIO: &str = "retroflux_nes_audio";
@@ -15,108 +13,74 @@ const SPRITES: &str = "retroflux_nes_sprite_limit";
 const DIRECTIONS: &str = "retroflux_nes_opposing_directions";
 
 pub(crate) const OPTIONS: &[CoreOption] = &[
-    CoreOption {
-        key: PALETTE,
-        description: "Color palette",
-        default: "reference",
-        values: &["reference", "vivid", "soft", "grayscale", "custom"],
-    },
-    CoreOption {
-        key: OVERSCAN,
-        description: "Vertical overscan",
-        default: "cropped",
-        values: &["cropped", "full"],
-    },
-    CoreOption {
-        key: ASPECT,
-        description: "Aspect ratio",
-        default: "reference",
-        values: &["reference", "4:3", "square"],
-    },
-    CoreOption {
-        key: SPRITES,
-        description: "Sprite limit per scanline",
-        default: "hardware",
-        values: &["hardware", "unlimited"],
-    },
-    CoreOption {
-        key: DIRECTIONS,
-        description: "Opposing directions",
-        default: "allowed",
-        values: &["allowed", "neutral"],
-    },
-    CoreOption {
-        key: AUDIO,
-        description: "Audio mixer (restart)",
-        default: "bandlimited",
-        values: &["bandlimited", "reference"],
-    },
+    CoreOption::new(
+        PALETTE,
+        "Color palette",
+        "reference",
+        &["reference", "vivid", "soft", "grayscale", "custom"],
+    )
+    .info("Custom reads a 192-byte RGB palette from the path in RETROFLUX_NES_PALETTE.")
+    .labels(&["Reference", "Vivid", "Soft", "Grayscale", "Custom"]),
+    CoreOption::new(
+        OVERSCAN,
+        "Vertical overscan",
+        "cropped",
+        &["cropped", "full"],
+    )
+    .info("Crop eight lines at each edge or display the entire raster.")
+    .labels(&["Cropped (256×224)", "Full (256×240)"]),
+    CoreOption::new(
+        ASPECT,
+        "Aspect ratio",
+        "reference",
+        &["reference", "4:3", "square"],
+    )
+    .info("Reference uses 8:7 pixels. Square pixels preserve the raw image proportions.")
+    .labels(&["Reference", "4:3", "Square pixels"]),
+    CoreOption::new(
+        SPRITES,
+        "Sprite limit per scanline",
+        "hardware",
+        &["hardware", "unlimited"],
+    )
+    .info("Drawing more than eight sprites can reduce flicker but may reveal hidden graphics.")
+    .labels(&["Hardware (8)", "Unlimited (64)"]),
+    CoreOption::new(
+        DIRECTIONS,
+        "Opposing directions",
+        "allowed",
+        &["allowed", "neutral"],
+    )
+    .info("Neutral cancels Up + Down and Left + Right independently on both controllers.")
+    .labels(&["Allowed", "Neutral"]),
+    CoreOption::new(
+        AUDIO,
+        "Audio mixer (restart)",
+        "bandlimited",
+        &["bandlimited", "reference"],
+    )
+    .startup_only()
+    .info("Band-limited reduces aliasing before 48 kHz output. Load states in the same mixer mode.")
+    .labels(&["Band-limited (4×)", "Reference"]),
 ];
-
-pub(crate) const METADATA: &[OptionMetadata] = &[
-    OptionMetadata {
-        key: PALETTE,
-        category: "",
-        info: "Custom reads a 192-byte RGB palette from the path in RETROFLUX_NES_PALETTE.",
-        labels: &["Reference", "Vivid", "Soft", "Grayscale", "Custom"],
-    },
-    OptionMetadata {
-        key: OVERSCAN,
-        category: "",
-        info: "Crop eight lines at each edge or display the entire raster.",
-        labels: &["Cropped (256×224)", "Full (256×240)"],
-    },
-    OptionMetadata {
-        key: ASPECT,
-        category: "",
-        info: "Reference uses 8:7 pixels. Square pixels preserve the raw image proportions.",
-        labels: &["Reference", "4:3", "Square pixels"],
-    },
-    OptionMetadata {
-        key: SPRITES,
-        category: "",
-        info: "Drawing more than eight sprites can reduce flicker but may reveal hidden graphics.",
-        labels: &["Hardware (8)", "Unlimited (64)"],
-    },
-    OptionMetadata {
-        key: DIRECTIONS,
-        category: "",
-        info: "Neutral cancels Up + Down and Left + Right independently on both controllers.",
-        labels: &["Allowed", "Neutral"],
-    },
-    OptionMetadata {
-        key: AUDIO,
-        category: "",
-        info: "Band-limited reduces aliasing before 48 kHz output. Load states in the same mixer mode.",
-        labels: &["Band-limited (4×)", "Reference"],
-    },
-];
-
-const fn input(port: u32, button: Button, description: &'static str) -> InputDescriptor {
-    InputDescriptor {
-        port,
-        control: button.control(),
-        description,
-    }
-}
 
 pub(crate) const INPUTS: &[InputDescriptor] = &[
-    input(0, Button::A, "A"),
-    input(0, Button::B, "B"),
-    input(0, Button::Select, "Select"),
-    input(0, Button::Start, "Start"),
-    input(0, Button::Up, "Up"),
-    input(0, Button::Down, "Down"),
-    input(0, Button::Left, "Left"),
-    input(0, Button::Right, "Right"),
-    input(1, Button::A, "A"),
-    input(1, Button::B, "B"),
-    input(1, Button::Select, "Select"),
-    input(1, Button::Start, "Start"),
-    input(1, Button::Up, "Up"),
-    input(1, Button::Down, "Down"),
-    input(1, Button::Left, "Left"),
-    input(1, Button::Right, "Right"),
+    InputDescriptor::button(0, Button::A, "A"),
+    InputDescriptor::button(0, Button::B, "B"),
+    InputDescriptor::button(0, Button::Select, "Select"),
+    InputDescriptor::button(0, Button::Start, "Start"),
+    InputDescriptor::button(0, Button::Up, "Up"),
+    InputDescriptor::button(0, Button::Down, "Down"),
+    InputDescriptor::button(0, Button::Left, "Left"),
+    InputDescriptor::button(0, Button::Right, "Right"),
+    InputDescriptor::button(1, Button::A, "A"),
+    InputDescriptor::button(1, Button::B, "B"),
+    InputDescriptor::button(1, Button::Select, "Select"),
+    InputDescriptor::button(1, Button::Start, "Start"),
+    InputDescriptor::button(1, Button::Up, "Up"),
+    InputDescriptor::button(1, Button::Down, "Down"),
+    InputDescriptor::button(1, Button::Left, "Left"),
+    InputDescriptor::button(1, Button::Right, "Right"),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

@@ -1,8 +1,12 @@
 //! Frozen workloads predate the mixer option. An empty list meant reference audio.
-use retroflux_sdk::CoreError;
+use retroflux_sdk::{Content, CoreError, Load};
 use retroflux_test_host::workload::{self, Limits, Route};
 
-pub const OPTIONS: &[(&str, &str)] = &[("retroflux_nes_audio", "reference")];
+const OPTIONS: &[(&str, &str)] = &[("retroflux_nes_audio", "reference")];
+
+pub fn load(rom: &[u8]) -> Load<'_> {
+    Load::content(Content::Bytes(rom)).options(OPTIONS)
+}
 
 pub fn read(input: impl std::io::Read, limits: Limits) -> Result<Vec<Route>, CoreError> {
     let expected = OPTIONS

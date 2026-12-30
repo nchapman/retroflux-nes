@@ -1,21 +1,16 @@
 //! Capture one release timing or counter pass over a verified Lab workload.
 
-mod archive;
-
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::ops::Range;
 #[cfg(not(feature = "profile"))]
 use std::time::Instant;
 
-#[path = "compat/bench.rs"]
-mod benchmark;
 mod compat;
-use benchmark::Reference;
 use native_retroflux_nes::Core;
-use retroflux_core::{Host, Session};
 use retroflux_recording::Frame;
-use retroflux_sdk::{Content, CoreError, NativeSession, Step};
-use retroflux_test_host::{AudioCount, LatestAv, VideoCount, bench, workload::Limits};
+use retroflux_sdk::{CoreError, Load, Step};
+use retroflux_test_host::profile as worker;
+use retroflux_test_host::{CountingHost, TestHost, bench, workload::Limits};
 use serde_json::{Value, json};
 
 const LIMITS: Limits = Limits {
@@ -25,30 +20,11 @@ const LIMITS: Limits = Limits {
     max_frames: 750_000,
 };
 
-fn window(total: usize, first: usize, frames: Option<usize>) -> Result<Range<usize>, CoreError> {
-    let start = first.checked_sub(1).ok_or("first frame must be positive")?;
-    let end = match frames {
-        Some(count) => start.checked_add(count).ok_or("frame window overflow")?,
-        None => total,
-    };
-    if start >= end || end > total {
-        return Err("profile window outside recording".into());
-    }
-    Ok(start..end)
-}
-
-fn observe(
-    content: Content<'_>,
-    script: &[Frame],
-    range: Range<usize>,
-) -> Result<Value, CoreError> {
+fn observe(load: Load<'_>, script: &[Frame], range: Range<usize>) -> Result<Value, CoreError> {
     #[cfg(feature = "profile")]
     use native_retroflux_nes::profile;
 
-    let mut session = NativeSession::<Core>::load_with_options(content, compat::OPTIONS)?;
-    let mut video = VideoCount::default();
-    let mut audio = AudioCount::default();
-    let mut av = LatestAv::default();
+    let mut player = TestHost::<Core>::load_counting(load)?;
     #[cfg(not(feature = "profile"))]
     let mut ns = Vec::with_capacity(range.len());
     #[cfg(feature = "profile")]
@@ -56,12 +32,8 @@ fn observe(
         .map(|(name, _)| (name, Vec::with_capacity(range.len())))
         .collect();
     for (i, mut input) in script[..range.end].iter().copied().enumerate() {
-        let mut host = std::hint::black_box(Host {
-            input: &mut input,
-            video: &mut video,
-            audio: &mut audio,
-            av: &mut av,
-        });
+        let (session, host) = player.parts_with_input(&mut input);
+        let mut host = std::hint::black_box(host);
         #[cfg(not(feature = "profile"))]
         let start = range.contains(&i).then(Instant::now);
         #[cfg(feature = "profile")]
@@ -91,31 +63,7 @@ fn observe(
 
 // Lab uses positional windows for ordinary passes and a two-line handshake for sampling.
 fn arguments(args: &[&str]) -> Result<(usize, Option<usize>, Option<usize>), CoreError> {
-    match args {
-        [first] => Ok((first.parse()?, None, None)),
-        [first, frames] => Ok((first.parse()?, Some(frames.parse()?), None)),
-        [
-            "--mode",
-            "sample",
-            "--first",
-            first,
-            "--repeat",
-            repeat,
-            rest @ ..,
-        ] if !cfg!(feature = "profile") => {
-            let frames = match rest {
-                [] => None,
-                ["--frames", n] => Some(n.parse()?),
-                _ => return Err("expected optional --frames N".into()),
-            };
-            let repeat = repeat.parse()?;
-            if !(1..=1000).contains(&repeat) {
-                return Err("expected 1-1000 sample repetitions".into());
-            }
-            Ok((first.parse()?, frames, Some(repeat)))
-        }
-        _ => Err("expected FIRST [FRAMES] or Lab sample arguments".into()),
-    }
+    worker::positional(args, cfg!(feature = "profile"))
 }
 
 #[test]
@@ -132,65 +80,39 @@ fn sample_arguments_match_lab_protocol() {
     assert!(arguments(&args).is_err());
 }
 
-struct Player {
-    session: NativeSession<Core>,
-    video: VideoCount,
-    audio: AudioCount,
-    av: LatestAv,
-}
+type Player = CountingHost<Core>;
 
-impl Player {
-    fn step(&mut self, mut input: Frame) -> Result<(), CoreError> {
-        let mut host = std::hint::black_box(Host {
-            input: &mut input,
-            video: &mut self.video,
-            audio: &mut self.audio,
-            av: &mut self.av,
-        });
-        if self.session.step(&mut host)? != Step::Continue {
-            return Err("unexpected shutdown during sampling".into());
-        }
-        Ok(())
+fn sample_step(player: &mut Player, mut input: Frame) -> Result<(), CoreError> {
+    let (session, host) = player.parts_with_input(&mut input);
+    if session.step(&mut std::hint::black_box(host))? != Step::Continue {
+        return Err("unexpected shutdown during sampling".into());
     }
+    Ok(())
 }
 
 // Lab recognizes this non-generic symbol even without a Rust demangler.
 #[inline(never)]
 fn profile_window(player: &mut Player, frames: &[Frame]) -> Result<(), CoreError> {
     for &frame in frames {
-        player.step(frame)?;
+        sample_step(player, frame)?;
     }
     Ok(())
 }
 
 fn sample(
     stdin: &mut impl BufRead,
-    content: Content<'_>,
+    load: Load<'_>,
     frames: &[Frame],
     skip: usize,
     repeat: usize,
 ) -> Result<(), CoreError> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "READY")?;
-    stdout.flush()?;
-    if stdin.fill_buf()?.first() != Some(&b'\n') {
-        return Err("missing sampler acknowledgement".into());
-    }
-    for _ in 0..repeat {
-        let mut player = Player {
-            session: NativeSession::<Core>::load_with_options(content, compat::OPTIONS)?,
-            video: VideoCount::default(),
-            audio: AudioCount::default(),
-            av: LatestAv::default(),
-        };
+    worker::sample(stdin, io::stdout().lock(), repeat, frames.len(), |_| {
+        let mut player = TestHost::<Core>::load_counting(load)?;
         for &frame in &frames[..skip] {
-            player.step(frame)?;
+            sample_step(&mut player, frame)?;
         }
-        profile_window(&mut player, &frames[skip..])?;
-    }
-    writeln!(stdout, "DONE")?;
-    stdout.flush()?;
-    Ok(())
+        profile_window(&mut player, &frames[skip..])
+    })
 }
 
 fn main() -> Result<(), CoreError> {
@@ -198,15 +120,7 @@ fn main() -> Result<(), CoreError> {
     let (first, frames, repeat) = arguments(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     let mut stdin = io::stdin().lock();
     let routes = if repeat.is_some() {
-        // Leave the sampler's acknowledgement on stdin for the READY handshake.
-        let mut line = Vec::new();
-        stdin
-            .by_ref()
-            .take(LIMITS.max_json + 1)
-            .read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
-            return Err("missing sample workload line".into());
-        }
+        let line = worker::workload_line(&mut stdin, LIMITS.max_json)?;
         let routes = compat::read(&line[..], LIMITS)?;
         if routes.len() != 1 {
             return Err("sample requires one route".into());
@@ -219,21 +133,15 @@ fn main() -> Result<(), CoreError> {
         if route.mode != "ntsc" || route.group != "acceptance" {
             return Err("expected NTSC acceptance workload".into());
         }
-        let range = window(route.frames.try_into()?, first, frames)?;
-        let (rom, script) = route.load(|path| archive::read(path, LIMITS.max_content))?;
+        let range = worker::window(first, frames, route.frames.try_into()?)?;
+        let (rom, script) = route.load_member(retroflux_libretro::read_archive_member_exact)?;
         let name = format!("{}/{}", route.suite, route.id);
-        let content = Content::Bytes(&rom);
+        let load = compat::load(&rom);
         if let Some(repeat) = repeat {
-            return sample(
-                &mut stdin,
-                content,
-                &script[..range.end],
-                range.start,
-                repeat,
-            );
+            return sample(&mut stdin, load, &script[..range.end], range.start, repeat);
         }
-        let mut row = observe(content, &script, range)?;
-        let digest = bench::replay_digest::<Reference>(&name, content, &script)?;
+        let mut row = observe(load, &script, range)?;
+        let digest = bench::replay_digest::<Core>(&name, load, &script)?;
         row["digest"] = digest.into();
         row["name"] = name.into();
         row["content_id"] = route.content_id.into();
@@ -248,9 +156,9 @@ fn main() -> Result<(), CoreError> {
 
 #[test]
 fn windows_use_absolute_one_based_frames() {
-    assert_eq!(window(10, 1, None).unwrap(), 0..10);
-    assert_eq!(window(10, 3, Some(4)).unwrap(), 2..6);
-    assert_eq!(window(10, 10, None).unwrap(), 9..10);
+    assert_eq!(worker::window(1, None, 10).unwrap(), 0..10);
+    assert_eq!(worker::window(3, Some(4), 10).unwrap(), 2..6);
+    assert_eq!(worker::window(10, None, 10).unwrap(), 9..10);
     for (first, frames) in [
         (0, None),
         (11, None),
@@ -258,7 +166,7 @@ fn windows_use_absolute_one_based_frames() {
         (1, Some(0)),
         (2, Some(usize::MAX)),
     ] {
-        assert!(window(10, first, frames).is_err());
+        assert!(worker::window(first, frames, 10).is_err());
     }
 }
 
@@ -282,9 +190,9 @@ fn observes_only_the_selected_frames() {
         0x4c, 0x0e, 0x80, // Self-jump.
     ];
     let rom = nrom_probe(&program);
-    let content = Content::Bytes(&rom);
+    let load = compat::load(&rom);
     let script = [Frame::default(); 6];
-    let selected = observe(content, &script, 3..6).unwrap();
+    let selected = observe(load, &script, 3..6).unwrap();
     #[cfg(not(feature = "profile"))]
     {
         let ns = selected["ns"].as_array().unwrap();
@@ -294,7 +202,7 @@ fn observes_only_the_selected_frames() {
     }
     #[cfg(feature = "profile")]
     {
-        let full = observe(content, &script, 0..6).unwrap();
+        let full = observe(load, &script, 0..6).unwrap();
         let full = full["counters"].as_object().unwrap();
         let counts = selected["counters"].as_object().unwrap();
         assert!(selected.get("ns").is_none());
@@ -346,7 +254,7 @@ fn counts_dmc_dma_bus_fetches_and_progressive_tiles() {
         0xa9, 0x4c, 0x85, 0x00, // Install JMP $0000 in CPU RAM.
         0xa9, 0x00, 0x85, 0x01, 0x85, 0x02, 0x4c, 0x00, 0x00, // Execute from RAM.
     ]);
-    let row = observe(Content::Bytes(&rom), &[Frame::default(); 4], 0..4).unwrap();
+    let row = observe(compat::load(&rom), &[Frame::default(); 4], 0..4).unwrap();
     let counts = &row["counters"];
     assert_eq!(counts["dma.dmc_bytes"], json!([1, 0, 0, 0]));
     assert!(counts["dist.cpu.opcode_fetch.bus"][3].as_u64().unwrap() > 0);

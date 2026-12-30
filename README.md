@@ -45,8 +45,8 @@ reload the cartridge before loading an old state. The new default is
 ## Build and test
 
 From the checkout root, use [mise](https://mise.jdx.dev/), Python 3, a POSIX
-shell and a C compiler/linker. On Ubuntu also install `pkg-config`,
-`libasound2-dev` and `libudev-dev`. Review [mise.toml](mise.toml), then run
+shell and a C compiler/linker. On Ubuntu also install `pkg-config`
+and `libudev-dev`. Review [mise.toml](mise.toml), then run
 these public checks without a game or reference core:
 
 ```sh
@@ -60,7 +60,7 @@ mise run build:export
 - `check` runs formatting, lints, Rust docs and tests, including [native vs.
   libretro comparisons](tests/parity.rs) on generated cartridges.
 - `doctor:public` checks metadata and public pins, not gameplay. The first
-  Lab run builds and caches revision `655818a` from GitHub with Cargo.
+  Lab run builds and caches revision `7a420b0` from GitHub with Cargo.
 - `build:export` builds the locked release workspace under `target/release/`.
   Keep `Cargo.lock` committed.
 
@@ -89,9 +89,10 @@ For timing after correctness checks, see [benchmarks](docs/PERFORMANCE.md).
 
 ## Core options
 
-Use the frontend's core options menu. Native hosts can pass these keys to
-`NativeSession::load_with_options` and use `set_option` for live changes.
-Reset and state restore don't change host settings.
+Use the frontend's core options menu. Native hosts can pass key/value pairs to
+`NativeSession::<Core>::load(Load::content(content).options(choices))`
+and use `set_option` for live changes. Reset and state restore don't change
+host settings.
 
 | Setting | Default | Other values |
 |---|---|---|
@@ -122,7 +123,7 @@ an edited file.
 
 ## Development
 
-The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/655818ac76ba708111c8a20aeb2397050bbb9985/CORE_SDK.md)
+The native [Retroflux SDK](https://github.com/nchapman/retroflux/blob/7a420b039e894439bbb07da92de230f6a24feb1a/CORE_SDK.md)
 adapter and libretro export share one Rust machine. Read the [architecture](PLAN.md)
 and [roadmap](ROADMAP.md) before implementing devices. For development only,
 set `RETROFLUX_LAB` to the absolute path of a trusted Lab executable to

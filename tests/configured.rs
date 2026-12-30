@@ -2,7 +2,7 @@
 //! runs in its own integration test binary, separate from default parity.
 mod support;
 
-use retroflux_core::SaveState;
+use retroflux_sdk::host::SaveState;
 use support::parity::Parity;
 
 impl Parity {
@@ -12,6 +12,7 @@ impl Parity {
         assert_eq!(geometry.aspect_ratio, Some(aspect));
         let frame = self.native.video.last_frame().unwrap();
         assert_eq!((frame.width, frame.height), (256, height));
+        assert_eq!(frame.format, retroflux_sdk::PixelFormat::Xrgb8888);
         let monochrome = frame.data.as_chunks::<4>().0.iter().all(|&pixel| {
             let [b, g, r, _] = u32::from_ne_bytes(pixel).to_le_bytes();
             r == g && g == b
@@ -31,6 +32,10 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
         ("retroflux_nes_audio", "reference"),
     ];
     let mut p = Parity::start(&choices);
+    // The initial mode must be resolved at load, before the first host step.
+    let initial = p.native.session().av_info().geometry;
+    assert_eq!((initial.width, initial.height), (256, 240));
+    assert_eq!(initial.aspect_ratio, Some(256.0 / 240.0));
     assert_eq!(p.session.options().len(), choices.len());
     for (key, value) in choices {
         let option = p.session.options().iter().find(|o| o.key == key).unwrap();
@@ -57,7 +62,7 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
         ("retroflux_nes_sprite_limit", "hardware"),
         ("retroflux_nes_opposing_directions", "allowed"),
     ] {
-        p.native.session().set_option(key, value).unwrap();
+        p.native.session_mut().set_option(key, value).unwrap();
         p.session.set_option(key, value).unwrap();
     }
     assert_eq!(p.exported.av.changes().len(), 1);
@@ -80,7 +85,7 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
         ("retroflux_nes_overscan", "full"),
         ("retroflux_nes_palette", "grayscale"),
     ] {
-        p.native.session().set_option(key, value).unwrap();
+        p.native.session_mut().set_option(key, value).unwrap();
         p.session.set_option(key, value).unwrap();
     }
     p.frame([1, 0]);

@@ -84,9 +84,11 @@ struct Ports {
     /// Reads since the strobe's last falling edge, per port (wrapping like the
     /// reference's `uint8_t` counters).
     readbit: [u8; 2],
+    /// A Four Score sits between the pads and the console. Fixed by the ROM.
+    four_score: bool,
 }
 
-snapshot_record!(Ports { strobe, readbit });
+snapshot_record!(Ports { strobe, readbit } skip { four_score });
 
 impl Ports {
     /// Handle a `$4016` write: a 1→0 strobe edge restarts both ports' counters.
@@ -99,11 +101,16 @@ impl Ports {
     }
 
     /// Read one controller bit from `port`: the live pad's bits 0-7 in serial
-    /// order, then 1s (the reference's behavior with no four-score connected), with
-    /// the open-bus top bits.
+    /// order, then 1s, with the open-bus top bits. A Four Score follows the pad
+    /// with player 3 or 4 (not connected here), then its signature: a single 1
+    /// at read 19 on `$4016` and read 18 on `$4017`.
     fn read(&mut self, port: usize, pad: u8, open_bus: u8) -> u8 {
         let n = self.readbit[port];
-        let bit = if n < 8 { (pad >> n) & 1 } else { 1 };
+        let bit = match n {
+            0..8 => (pad >> n) & 1,
+            _ if self.four_score => u8::from(usize::from(n) == 19 - port),
+            _ => 1,
+        };
         self.readbit[port] = n.wrapping_add(1);
         bit | (open_bus & 0xc0)
     }
@@ -162,7 +169,10 @@ impl Machine {
             ppu: Ppu::power(),
             cart,
             ram,
-            ports: Ports::default(),
+            ports: Ports {
+                four_score: crate::four_score::connected(&rom.prg, &rom.chr),
+                ..Ports::default()
+            },
             open_bus: 0,
             pad: [0, 0],
             total_dots: 0,
@@ -488,6 +498,8 @@ impl BusView<'_> {
                     self.run_oam_dma::<FAST>(page, cpu.ts);
                     cpu.ts += 512;
                 }
+                // Device writes can move sprite 0 and with it the next stop.
+                next = self.wake();
             }
             // Apart from self-jumps, foldable loops end in a relative branch.
             // The displacement from PC + 2 is still on the bus. A match is
@@ -760,10 +772,7 @@ impl BusView<'_> {
             0x4016 => self.ports.write(value),
             0x4000..=0x4013 | 0x4015 | 0x4017 => {
                 let per_ts = (ts - self.frame_end_ts) as u32;
-                let dma = self
-                    .apu
-                    .write(addr, value, per_ts, &mut |a| self.cart.cpu_read(a));
-                *self.apu_dma += dma;
+                self.apu.write(addr, value, per_ts);
             }
             0x5000..=0x5015 if self.cart.mapper() == 5 => {
                 let per_ts = (ts - self.frame_end_ts) as u32;
@@ -771,6 +780,7 @@ impl BusView<'_> {
             }
             _ => {
                 if self.cart.write_catches_up(addr, value, ts) {
+                    self.cart.switch_nametable_early(addr, value);
                     let dots = self.dots(ts);
                     self.ppu.line_update(dots, self.cart);
                 }
@@ -915,6 +925,52 @@ mod tests {
             row[120..].iter().all(|&c| c == PALETTE[0x2a]),
             "a work RAM write neither latches nor flushes"
         );
+    }
+
+    /// Mapper 118 or 95 image whose nametable follows a CHR register. Tile 1 is
+    /// colour 1 and tile 2 colour 2, exchanged in the 1 KiB CHR pages from 2 on.
+    fn page_nametable_rom(mapper: u8) -> Rom {
+        let mut v = vec![0u8; 16];
+        v[..4].copy_from_slice(b"NES\x1a");
+        v[4] = 2;
+        v[5] = 2;
+        v[6] = mapper << 4;
+        v[7] = mapper & 0xf0;
+        let prg = 2 * 16 * 1024;
+        v.resize(16 + prg + 2 * 8 * 1024, 0);
+        for (page, chr) in v[16 + prg..]
+            .as_chunks_mut::<1024>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (a, b) = if page < 2 { (16, 40) } else { (24, 32) };
+            chr[a..a + 8].fill(0xff);
+            chr[b..b + 8].fill(0xff);
+        }
+        parse(&v).unwrap()
+    }
+
+    #[test]
+    fn chr_page_nametables_switch_before_the_reached_tiles_are_drawn() {
+        for (mapper, bank) in [(118, 0x82), (95, 0x22)] {
+            let mut m = Machine::new(&page_nametable_rom(mapper)).unwrap();
+            m.ppu.vram[..0x3c0].fill(1);
+            m.ppu.vram[0x400..0x7c0].fill(2);
+            mid_line(&mut m);
+            m.bus().write(0x8000, 0, 3672);
+            m.bus().write(0x8001, bank, 3672);
+            m.advance_ppu(FRAME_DOTS / 3 + 1);
+            let row = line_10(&m);
+            assert!(
+                row[8..120].iter().all(|&c| c == PALETTE[0x2a]),
+                "mapper {mapper}: reached tiles use the new table and old bank"
+            );
+            assert!(
+                row[120..].iter().all(|&c| c == PALETTE[0x16]),
+                "mapper {mapper}: the rest use the new bank too"
+            );
+        }
     }
 
     #[test]
@@ -1092,6 +1148,23 @@ mod tests {
         }
         assert_eq!(ports.read(0, 0, 0x40), 0x41);
         assert_eq!(ports.read(0, 0, 0x40), 0x41);
+    }
+
+    #[test]
+    fn four_score_reports_an_absent_pad_then_its_signature() {
+        for (port, signature) in [(0, 0x10), (1, 0x20)] {
+            let mut ports = Ports {
+                four_score: true,
+                ..Ports::default()
+            };
+            let bytes: [u8; 4] = std::array::from_fn(|_| {
+                (0..8).fold(0, |byte, i| byte | (ports.read(port, 0xa5, 0) << i))
+            });
+            assert_eq!(bytes[..2], [0xa5, 0]);
+            // The signature is the third byte, sent high bit first.
+            assert_eq!(bytes[2].reverse_bits(), signature);
+            assert_eq!(bytes[3], 0);
+        }
     }
 
     /// MMC5 image with CHR ROM (mapper 5, vertical mirroring).
@@ -1343,6 +1416,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sprite_zero_polls_match_single_steps_at_every_line_phase() {
+        let mut rom = cnrom_rom();
+        let code = [
+            0xa9, 0x08, 0x8d, 0, 0x20, // sprites from the second pattern table
+            0xa9, 1, 0x85, 0x10, // count hits from 1
+            0xa9, 0x1e, 0x8d, 1, 0x20, // enable rendering
+            0xa9, 0x4f, 0x8d, 0x10, 0x40, // looping DMC, shortest period
+            0xa9, 0x10, 0x8d, 0x15, 0x40, // start it
+            0x2c, 2, 0x20, 0x10, 0xfb, // wait for vblank
+            0x2c, 2, 0x20, 0x70, 0xfb, // wait for the hit flag to clear
+            0xa9, 0, 0x8d, 3, 0x20, // after the NMI dot, move sprite 0
+            0xa5, 0x10, 0x29, 0x0f, 0x0a, 0x0a, 0x0a, // eight lines down
+            0x8d, 4, 0x20, //
+            0x2c, 2, 0x20, 0xfe, 0, 2, 0x50, 0xf8, // wait for the hit, INC $0200,X between
+            0xe6, 0x10, 0x4c, 0x18, 0x80, // count it and repeat
+        ];
+        rom.prg[..code.len()].copy_from_slice(&code);
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        // Tile 0 is opaque in the background; its sprite shows only x 6 and 7.
+        rom.chr[..8].fill(0xff);
+        rom.chr[0x1000..0x1008].fill(3);
+        let mut fast = Machine::new(&rom).unwrap();
+        fast.ppu.vram.fill(0);
+        let mut slow = fast.clone();
+        for frame in 0..60 {
+            fast.run_frame();
+            slow.run::<false>();
+            assert!(fast.snapshot() == slow.snapshot(), "frame {frame}");
+        }
+        assert!(
+            (50..62).contains(&fast.ram[0x10]),
+            "sprite 0 hits each frame"
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! refused restore leaves the machine as it was.
 #![forbid(unsafe_code)]
 
+mod four_score;
 mod machine;
 mod options;
 #[cfg(feature = "profile")]

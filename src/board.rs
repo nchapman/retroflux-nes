@@ -274,6 +274,8 @@ pub struct Cartridge {
     mmc5: Mmc5,
     /// MMC5 external RAM (`$5C00-$5FFF`), also reachable as nametable memory.
     ex_ram: [u8; 1024],
+    /// The upper two nametables of a four-screen MMC3 board; empty otherwise.
+    four_screen: Vec<u8>,
     /// ROM and the CPU drive the bus together, so a latch write is the written
     /// value ANDed with the ROM byte it lands on (UxROM and CNROM, submapper 2).
     bus_conflicts: bool,
@@ -297,6 +299,7 @@ impl crate::snapshot::Pack for Cartridge {
             + self.mmc3.size()
             + self.mmc5.size()
             + self.ex_ram.size()
+            + self.four_screen.size()
     }
 
     fn put(&self, w: &mut crate::snapshot::Writer) -> crate::snapshot::Result<()> {
@@ -315,7 +318,8 @@ impl crate::snapshot::Pack for Cartridge {
         self.mmc1.put(w)?;
         self.mmc3.put(w)?;
         self.mmc5.put(w)?;
-        self.ex_ram.put(w)
+        self.ex_ram.put(w)?;
+        self.four_screen.put(w)
     }
 
     fn get(&mut self, r: &mut crate::snapshot::Reader) -> crate::snapshot::Result<()> {
@@ -341,6 +345,7 @@ impl crate::snapshot::Pack for Cartridge {
         self.mmc3.get(r)?;
         self.mmc5.get(r)?;
         self.ex_ram.get(r)?;
+        self.four_screen.get(r)?;
         if self.latch > u8::MAX as usize {
             return Err(SnapshotError::Value("bank latch"));
         }
@@ -449,6 +454,11 @@ impl Cartridge {
             }),
             mmc5: Mmc5::power(rom.prg.len().next_power_of_two(), prg_ram >> 13),
             ex_ram: [0; 1024],
+            four_screen: if rom.mapper == 4 && rom.mirroring == Mirroring::FourScreen {
+                vec![0; 2048]
+            } else {
+                Vec::new()
+            },
             bus_conflicts: matches!(rom.mapper, 2 | 3) && rom.nes2 && rom.submapper == 2,
         };
         // Seed the trainer in bank zero of the backing allocation
@@ -525,6 +535,26 @@ impl Cartridge {
             5 => matches!(addr, 0x5101 | 0x5120..=0x512b),
             7 => addr >= 0x4020,
             _ => false,
+        }
+    }
+
+    /// Boards that drive the nametable page from a CHR register switch it
+    /// before the reference's CHR sync flushes the scanline, so the tiles
+    /// already reached take the new page but keep their old patterns.
+    pub(crate) fn switch_nametable_early(&mut self, addr: u16, value: u8) {
+        match self.mapper {
+            95 => self.banks.switch_page_bits(value),
+            118 => {
+                // A register covering two pages flushes after the first one.
+                if let Some(page) = self.mmc3.first_chr_page(addr, value)
+                    && page < 4
+                {
+                    let mut next = self.mmc3.clone();
+                    next.write(addr, value);
+                    self.nt_base[page] = usize::from(next.chr_bank(page as u16 * 0x400) >> 7) << 10;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -649,6 +679,8 @@ impl Cartridge {
             7 | 78 | 89 | 152 => Mirroring::SingleScreen0,
             _ if self.has_banks() => self.banks.mirroring(self.mapper, self.header_mirroring),
             1 | 155 if self.submapper != 7 => self.mmc1.mirroring(),
+            // Four-screen boards leave the $A000 mirroring output unconnected.
+            4 if !self.four_screen.is_empty() => Mirroring::FourScreen,
             4 | 76 | 119 => self.mmc3.mirroring(),
             _ => self.header_mirroring,
         }
@@ -726,6 +758,9 @@ impl Cartridge {
         if let Some(i) = self.extra_nt(addr) {
             return self.chr[i];
         }
+        if addr & 0x800 != 0 && !self.four_screen.is_empty() {
+            return self.four_screen[usize::from(addr & 0x7ff)];
+        }
         if self.mapper == 5 {
             return self.mmc5_nametable_read(addr, vram);
         }
@@ -756,6 +791,10 @@ impl Cartridge {
         }
         if let Some(i) = self.extra_nt(addr) {
             self.chr[i] = value;
+            return;
+        }
+        if addr & 0x800 != 0 && !self.four_screen.is_empty() {
+            self.four_screen[usize::from(addr & 0x7ff)] = value;
             return;
         }
         if self.external_nt(addr).is_some() {
@@ -812,7 +851,10 @@ impl Cartridge {
     }
 
     pub(crate) fn cacheable_nametables(&self) -> bool {
-        if self.observes_ppu() || matches!(self.mapper, 19 | 68 | 77) {
+        if self.observes_ppu()
+            || matches!(self.mapper, 19 | 68 | 77)
+            || !self.four_screen.is_empty()
+        {
             return false;
         }
         // The row key does not track ExRAM attributes or fill pages.

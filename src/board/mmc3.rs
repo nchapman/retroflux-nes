@@ -125,6 +125,17 @@ impl Mmc3 {
         }
     }
 
+    /// First 1 KiB CHR page a write remaps, if any.
+    pub(super) fn first_chr_page(&self, addr: u16, value: u8) -> Option<usize> {
+        let page = |cmd: u8, slot: usize| slot ^ if cmd & 0x80 != 0 { 4 } else { 0 };
+        match (addr & 0xe001, usize::from(self.cmd & 7)) {
+            (0x8000, _) if (value ^ self.cmd) & 0x80 != 0 => Some(page(value, 0)),
+            (0x8001, reg @ 0..=1) => Some(page(self.cmd, reg * 2)),
+            (0x8001, reg @ 2..=5) => Some(page(self.cmd, reg + 2)),
+            _ => None,
+        }
+    }
+
     pub(super) fn clock(&mut self) {
         if self.count == 0 || self.reload {
             self.count = self.latch;

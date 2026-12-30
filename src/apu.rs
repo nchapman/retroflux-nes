@@ -665,17 +665,17 @@ impl Apu {
 }
 
 impl Apu {
-    /// Apply an APU register write at per-frame CPU timestamp `ts`; `prg`
-    /// reads cartridge PRG should a DMC DMA fire while syncing. Returns the
-    /// DMA stall cycles the CPU owes.
-    pub fn write(&mut self, reg: u16, val: u8, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
+    /// Apply an APU register write at per-frame CPU timestamp `ts`.
+    pub fn write(&mut self, reg: u16, val: u8, ts: u32) {
         // $4015 and $4017 apply the cycles pending since the last sound hook
-        // before touching any state; that may run a DMC DMA.
-        let dma = if matches!(reg, 0x4015 | 0x4017) {
-            self.sync(ts, prg)
-        } else {
-            0
-        };
+        // before touching any state. A sample fetch that came due during this
+        // instruction still waits for the next one, so $4015 can cancel it.
+        if matches!(reg, 0x4015 | 0x4017) {
+            let c = std::mem::take(&mut self.acc);
+            self.clock_sequencer(c, ts);
+            self.clock_dmc(c, ts);
+            self.schedule();
+        }
         let per_ts = ts;
         let ts = ts + self.offs;
         match reg {
@@ -786,12 +786,11 @@ impl Apu {
         if reg <= 0x400f {
             self.psg[reg as usize & 0xf] = val;
         }
-        dma
     }
 
     /// Apply the CPU cycles accumulated since the last sound hook at per-frame
-    /// timestamp `ts`, as the reference does before `$4015`/`$4017` writes and
-    /// at the end of each frame. Returns any DMC DMA stall cycles.
+    /// timestamp `ts`, as the reference does at the end of each frame. Returns
+    /// any DMC DMA stall cycles.
     pub(crate) fn sync(&mut self, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
         let c = std::mem::take(&mut self.acc);
         self.hook(c, ts, prg)
@@ -995,17 +994,28 @@ impl Apu {
     fn hook(&mut self, c: u32, ts: u32, prg: &mut impl FnMut(u16) -> u8) -> u32 {
         #[cfg(feature = "profile")]
         add(Counter::AudioHooks, 1);
+        self.clock_sequencer(c, ts);
+        let dma = self.dmc_dma(prg);
+        self.clock_dmc(c, ts + dma);
+        self.schedule();
+        dma
+    }
+
+    fn clock_sequencer(&mut self, c: u32, ts: u32) {
         self.fhcnt -= c as i64 * 48;
         if self.fhcnt <= 0 {
             self.step(ts);
             self.fhcnt += FHINC;
         }
-        let dma = self.dmc_dma(prg);
+    }
+
+    /// Run the DMC output unit for `c` cycles ending at timestamp `ts`.
+    fn clock_dmc(&mut self, c: u32, ts: u32) {
         self.dmc_acc -= c as i64;
         while self.dmc_acc <= 0 {
             if self.dmc_have_sample {
                 let saved = self.offs;
-                let flush_ts = ts as i64 + dma as i64 + self.dmc_acc + saved as i64;
+                let flush_ts = ts as i64 + self.dmc_acc + saved as i64;
                 if flush_ts >= 0 {
                     self.flush_tnd(flush_ts as u32);
                 }
@@ -1029,8 +1039,6 @@ impl Apu {
                 }
             }
         }
-        self.schedule();
-        dma
     }
 }
 
@@ -1196,7 +1204,7 @@ mod tests {
     }
 
     fn write(apu: &mut Apu, reg: u16, val: u8) {
-        apu.write(reg, val, 0, &mut no_prg);
+        apu.write(reg, val, 0);
     }
 
     /// Run one frame of `fc` cycles in one-cycle instructions, giving `during`
@@ -1434,7 +1442,7 @@ mod tests {
         write(&mut apu, 0x400f, 0x38);
         let s = clock_frame(&mut apu, 29_780, |apu, ts| {
             if ts == 300 {
-                apu.write(0x4017, 0x00, ts, &mut no_prg);
+                apu.write(0x4017, 0x00, ts);
             }
         });
         // The step lands at 300 + 7458 = 7758 cycles: sample 7758 / 37.29 = 208.
@@ -1528,6 +1536,41 @@ mod tests {
     }
 
     #[test]
+    fn dmc_writes_leave_a_fetch_due_in_the_same_instruction_to_the_next() {
+        // Restarting right after the buffer empties must find it still empty:
+        // the restarted sample then fetches at once, not a whole byte later.
+        let run = |restart_at: u32| {
+            let mut fetches = Vec::new();
+            let mut apu = Apu::power();
+            write(&mut apu, 0x4010, 0x0f);
+            write(&mut apu, 0x4013, 0x01);
+            write(&mut apu, 0x4015, 0x10);
+            for ts in 1..=2000 {
+                if apu.sound_tick(1, ts, &mut no_prg) != 0 {
+                    fetches.push(ts);
+                }
+                if ts == restart_at {
+                    apu.write(0x4015, 0x00, ts);
+                    apu.write(0x4015, 0x10, ts);
+                }
+            }
+            fetches
+        };
+        let due = run(0)[1];
+        assert_eq!(run(due - 1)[1], due);
+        // Stopping there instead leaves nothing to fetch.
+        let mut apu = Apu::power();
+        write(&mut apu, 0x4010, 0x0f);
+        write(&mut apu, 0x4013, 0x01);
+        write(&mut apu, 0x4015, 0x10);
+        for ts in 1..due {
+            apu.sound_tick(1, ts, &mut no_prg);
+        }
+        apu.write(0x4015, 0x00, due - 1);
+        assert_eq!(apu.sound_tick(1, due, &mut no_prg), 0);
+    }
+
+    #[test]
     fn dmc_irq_is_acknowledged_by_status_and_cleared_by_disabling() {
         let play = || {
             let mut apu = Apu::power();
@@ -1574,7 +1617,7 @@ mod tests {
                 }
                 // The even step at 14965 leaves length 1; this step expires it.
                 15_000 => {
-                    apu.write(reg, val, ts, &mut no_prg);
+                    apu.write(reg, val, ts);
                 }
                 _ => {}
             })

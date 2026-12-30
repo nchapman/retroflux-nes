@@ -169,6 +169,48 @@ fn namco_95_and_oekakids_follow_the_ppu_address_bus() {
 }
 
 #[test]
+fn namco_95_fetches_move_the_nametable_only_when_their_bit_changes() {
+    let mut c = pages(95);
+    c.cpu_write(0x8001, 0x20, 0);
+    assert_eq!(
+        c.mirroring(),
+        Mirroring::SingleScreen1,
+        "the write shows it"
+    );
+    c.observe_ppu(0x1000);
+    assert_eq!(
+        c.mirroring(),
+        Mirroring::SingleScreen1,
+        "no fetch has selected table 1 yet, so table 0 is no change"
+    );
+    c.observe_ppu(0x0000);
+    c.observe_ppu(0x1000);
+    assert_eq!(c.mirroring(), Mirroring::SingleScreen0);
+}
+
+#[test]
+fn mmc3_four_screen_adds_two_nametables_and_ignores_mirroring() {
+    let mut r = variant(4, 0);
+    r.mirroring = Mirroring::FourScreen;
+    let mut c = Cartridge::new(&r).unwrap();
+    let mut ram = [0; 2048];
+    for i in 0..4 {
+        c.nametable_write(0x2000 + i * 1024, i as u8, &mut ram);
+    }
+    let saved = c.clone();
+    for mirroring in [0, 1] {
+        c.cpu_write(0xa000, mirroring, 0);
+        for i in 0..4 {
+            assert_eq!(c.nametable_read(0x2000 + i * 1024, &ram), i as u8);
+        }
+    }
+    let bytes = saved.record();
+    let mut restored = Cartridge::new(&r).unwrap();
+    restored.get(&mut Reader::new(&bytes)).unwrap();
+    assert_eq!(restored.nametable_read(0x2c00, &ram), 3);
+}
+
+#[test]
 fn irem_77_mixed_chr_and_four_distinct_name_tables() {
     let mut r = variant(77, 0);
     r.mirroring = Mirroring::FourScreen;

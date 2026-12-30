@@ -10,6 +10,11 @@
 use crate::rom::Mirroring;
 use crate::snapshot::snapshot_record;
 
+/// Mapper 95 marks beside the last fetch page in `count`: whether the last
+/// fetch's nametable bit, and the one now shown, differ from that page's bit.
+const FETCHED_OTHER: u8 = 8;
+const SHOWN_OTHER: u8 = 16;
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Banks {
     prg: [u8; 3],
@@ -55,7 +60,7 @@ impl Banks {
     pub(super) fn mirroring(&self, mapper: u16, header: Mirroring) -> Mirroring {
         let horizontal = match mapper {
             95 => {
-                return if self.chr[usize::from(self.count & 7)] & 32 != 0 {
+                return if (self.page_bit(self.count) != 0) != (self.count & SHOWN_OTHER != 0) {
                     Mirroring::SingleScreen1
                 } else {
                     Mirroring::SingleScreen0
@@ -159,11 +164,16 @@ impl Banks {
                 _ => {}
             },
             95 if region == 8 && addr & 1 == 0 => self.mode = value & 7,
-            95 if region == 8 => match usize::from(self.mode & 7) {
-                i @ 0..=1 => self.chr[2 * i..2 * i + 2].fill(value),
-                i @ 2..=5 => self.chr[i + 2] = value,
-                i => self.prg[i - 6] = value,
-            },
+            95 if region == 8 => {
+                self.switch_page_bits(value);
+                match usize::from(self.mode & 7) {
+                    i @ 0..=1 => self.chr[2 * i..2 * i + 2].fill(value),
+                    i @ 2..=5 => self.chr[i + 2] = value,
+                    i => self.prg[i - 6] = value,
+                }
+                // The write itself shows the last page's nametable.
+                self.count &= !SHOWN_OTHER;
+            }
             96 => self.mode = value,
             22 | 23 | 25 => self.write_vrc2(mapper, addr, value),
             32 | 75 => match region {
@@ -207,6 +217,42 @@ impl Banks {
         }
     }
 
+    /// Mapper 95 nametable bit held by a 1 KiB pattern page.
+    fn page_bit(&self, page: u8) -> u8 {
+        self.chr[usize::from(page & 7)] >> 5 & 1
+    }
+
+    /// Mapper 95: update only the nametable bits for a `$8001` CHR write. The
+    /// nametable in use stays put, so its marks flip with the page's own bit.
+    pub(super) fn switch_page_bits(&mut self, value: u8) {
+        let before = self.page_bit(self.count);
+        let page = |bank: u8| bank & !32 | value & 32;
+        match usize::from(self.mode & 7) {
+            i @ 0..=1 => {
+                for bank in &mut self.chr[2 * i..2 * i + 2] {
+                    *bank = page(*bank);
+                }
+            }
+            i @ 2..=5 => self.chr[i + 2] = page(self.chr[i + 2]),
+            _ => {}
+        }
+        if self.page_bit(self.count) != before {
+            self.count ^= FETCHED_OTHER | SHOWN_OTHER;
+        }
+    }
+
+    /// Mapper 95: a pattern fetch selects its page's nametable, but only if the
+    /// bit differs from the last fetch's. Returns whether the nametable moved.
+    fn fetch_page(&mut self, page: u8) -> bool {
+        let old = self.page_bit(self.count);
+        let fetched = old ^ u8::from(self.count & FETCHED_OTHER != 0);
+        let shown = old ^ u8::from(self.count & SHOWN_OTHER != 0);
+        let bit = self.page_bit(page);
+        let stale = bit == fetched && bit != shown;
+        self.count = page | if stale { SHOWN_OTHER } else { 0 };
+        bit != fetched && bit != shown
+    }
+
     pub(super) fn observe(&mut self, mapper: u16, addr: u16) -> bool {
         let next = match mapper {
             9 | 10 if matches!(addr & 0xeff0, 0x0fd0 | 0x0fe0) => {
@@ -217,7 +263,7 @@ impl Banks {
                     self.count & !bit
                 }
             }
-            95 if addr < 8192 => (addr >> 10) as u8,
+            95 if addr < 8192 => return self.fetch_page((addr >> 10) as u8),
             96 if addr & 0x3000 == 0x2000 => (addr >> 8) as u8 & 3,
             _ => return false,
         };

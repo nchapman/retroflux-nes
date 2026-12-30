@@ -321,7 +321,6 @@ impl Ppu {
         VIS_START - self.kook as u32
     }
 
-    #[cfg(test)]
     /// Frame dot at which visible scanline `n` reaches offset `off`.
     fn line_dot(&self, n: usize, off: u32) -> u32 {
         self.vis_base() + n as u32 * DOTS_PER_LINE + off
@@ -390,6 +389,28 @@ impl Ppu {
     /// mapper IRQ clocks and the frame boundary. Schedule even masked
     /// clocks: intervening instructions can enable rendering or IRQs.
     pub(crate) fn cpu_deadline(&self, cart: &Cartridge) -> u32 {
+        self.mapper_deadline(cart).min(self.sprite_zero_deadline())
+    }
+
+    /// Next line start with sprite 0 on it, or never. The hit check depends on
+    /// how far the CPU step crossing that dot ran past it.
+    fn sprite_zero_deadline(&self) -> u32 {
+        let base = self.vis_base();
+        if self.ppudead != 0 || self.dots >= base && self.status & 0x40 != 0 {
+            return u32::MAX;
+        }
+        let height = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
+        let first = usize::from(self.oam[0]);
+        let reached = (self.dots + DOTS_PER_LINE - ARM_DOT).saturating_sub(base) / DOTS_PER_LINE;
+        let line = first.max(reached as usize);
+        if line < (first + height).min(LINES - 1) {
+            self.line_dot(line, ARM_DOT)
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn mapper_deadline(&self, cart: &Cartridge) -> u32 {
         let end = self.frame_dots();
         if self.ppudead != 0 {
             return end;
@@ -526,7 +547,7 @@ impl Ppu {
             return start + ARM_DOT;
         }
         self.dots = start + ARM_DOT;
-        self.advance_line(n);
+        self.advance_line(n, target, cart);
         start + DOTS_PER_LINE
     }
 
@@ -624,6 +645,9 @@ impl Ppu {
     /// Dot 256 of visible line `n`: finish the line, composite sprites and fetch the next line's.
     fn finish_line(&mut self, n: usize, cart: &mut Cartridge) {
         self.finish_background(cart);
+        // A status poll late in the line can fetch the last tile before the
+        // beam passes sprite 0's final pixels, leaving nothing to draw here.
+        self.check_sprite_hit(LINE_END);
         // The reference's line end also advances the scroll when the last catch-up
         // had already drawn every tile before the fix-up point.
         if self.raster.tofix {
@@ -643,12 +667,21 @@ impl Ppu {
 
     /// Dot 325 of visible line `n`: build the next line's sprite pixels and arm its renderer.
     /// Nothing is armed after the last line: the reference keeps no line pending through vblank.
-    fn advance_line(&mut self, n: usize) {
+    fn advance_line(&mut self, n: usize, target: u32, cart: &mut Cartridge) {
         if self.sprite_on() {
             self.build_sprite_line();
         }
         if n + 1 < LINES {
             self.arm(self.dots as i32);
+            // The reference catches the new line up to the CPU at once. That
+            // shows only once sprite 0's hit window opens: the lookahead can
+            // draw the hit's tile early, delaying the check to a later tile.
+            let window = i64::from(target) - i64::from(self.dots) - 16;
+            if window > i64::from(self.raster.sphitx) && self.raster.sphitx != NO_HIT {
+                self.raster.tofix = false;
+                self.line_update(target, cart);
+                self.raster.tofix = true;
+            }
         }
     }
 
@@ -975,6 +1008,8 @@ impl Ppu {
     }
 
     /// Build the next line's sprite pixel buffer from the fetched sprites (sprite 0 on top).
+    /// With rendering off at dot 256 no new sprites are fetched. If it is back on
+    /// here, the old ones appear again, less the last one each time.
     fn build_sprite_line(&mut self) {
         self.raster.spork = false;
         if self.raster.numsprites == 0 {
@@ -1005,6 +1040,7 @@ impl Ppu {
         }
         self.raster.blurp = false;
         self.raster.spork = true;
+        self.raster.numsprites -= 1;
     }
 
     fn draw_sprite_pixels(&mut self, ca0: u8, ca1: u8, attr: u8, x: u8) {
@@ -1557,6 +1593,8 @@ mod tests {
         ppu.write(0x2005, 0x00, 0, &mut cart);
         ppu.write(0x2005, 0x04, 0, &mut cart);
         ppu.write(0x2001, 0x1a, 0, &mut cart);
+        // The CPU steps onto a sprite 0 line at its start.
+        ppu.advance(ppu.line_dot(9, ARM_DOT), &mut cart);
         let d = ppu.line_dot(10, 251);
         ppu.advance(d, &mut cart);
         assert_eq!(ppu.tiles_drawn(), 0, "nothing drawn before the read");
@@ -1594,6 +1632,77 @@ mod tests {
         // A transparent background pixel, or x 255, never hits.
         assert_eq!(run(0, 0x20), [false, false, false, false]);
         assert_eq!(run(1, 0xff), [false, false, false, false]);
+    }
+
+    /// Background of colour 1 with sprite 0 on scanline 16 at `x`, showing only
+    /// the pixels set in `row`.
+    fn sprite_zero(x: u8, row: u8) -> (Ppu, Cartridge) {
+        let (mut ppu, mut cart) = ready();
+        fill_tile(&mut cart, 0, 1, 1);
+        for y in 0..8 {
+            cart.ppu_write(0x20 + y, row);
+        }
+        ppu.vram[..0x3c0].fill(1);
+        ppu.oam[..4].copy_from_slice(&[0x0f, 2, 0, x]);
+        ppu.write(0x2001, 0x1e, 0, &mut cart);
+        (ppu, cart)
+    }
+
+    #[test]
+    fn sprite_zero_hits_at_the_line_end_after_a_poll_drew_the_last_tile() {
+        let (mut ppu, mut cart) = sprite_zero(248, 0x02);
+        ppu.advance(ppu.line_dot(15, ARM_DOT), &mut cart);
+        let d = ppu.line_dot(16, 249);
+        ppu.advance(d, &mut cart);
+        assert_eq!(ppu.read(0x2002, d, &mut cart) & 0x40, 0);
+        assert_eq!(ppu.tiles_drawn(), 34, "the poll fetched the whole line");
+        let end = ppu.line_dot(16, RENDER_DOT);
+        ppu.advance(end, &mut cart);
+        assert_eq!(ppu.read(0x2002, end, &mut cart) & 0x40, 0x40);
+    }
+
+    #[test]
+    fn a_step_past_the_line_start_can_delay_the_sprite_zero_hit() {
+        // Only x 6 and 7 are opaque, and the poll 29 dots in has passed them.
+        let run = |overrun: u32| {
+            let (mut ppu, mut cart) = sprite_zero(0, 0x03);
+            let start = ppu.line_dot(15, ARM_DOT);
+            ppu.advance(start + overrun, &mut cart);
+            [29, 50].map(|dot| {
+                ppu.advance(start + dot, &mut cart);
+                ppu.read(0x2002, start + dot, &mut cart) & 0x40 != 0
+            })
+        };
+        assert_eq!(run(16), [true, true]);
+        assert_eq!(
+            run(17),
+            [false, true],
+            "the line start already drew the tile, so no check until the next"
+        );
+    }
+
+    #[test]
+    fn sprites_repeat_less_the_last_when_the_next_fetch_is_blanked() {
+        let run = |blanked: usize| {
+            let (mut ppu, mut cart) = ready();
+            fill_tile(&mut cart, 0, 2, 1);
+            ppu.oam[..8].copy_from_slice(&[0x08, 2, 0, 0x20, 0x08, 2, 0, 0x40]);
+            ppu.write(0x2001, 0x1e, 0, &mut cart);
+            // Rendering is off across dot 256, when sprites are fetched.
+            for n in 15..15 + blanked {
+                for (dot, mask) in [(200, 0x00), (300, 0x1e)] {
+                    let d = ppu.line_dot(n, dot);
+                    ppu.advance(d, &mut cart);
+                    ppu.write(0x2001, mask, d, &mut cart);
+                }
+            }
+            ppu.advance(FRAME_DOTS, &mut cart);
+            let line = row(&ppu, 15 + blanked - 8);
+            [0x20, 0x40].map(|x| line[x] == PALETTE[0x20])
+        };
+        assert_eq!(run(0), [true, true], "row 6 of both sprites");
+        assert_eq!(run(1), [true, false], "the first build used up one slot");
+        assert_eq!(run(2), [false, false], "none left");
     }
 
     #[test]

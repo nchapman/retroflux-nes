@@ -1,5 +1,7 @@
 //! Capture one release timing or counter pass over a verified Lab workload.
 
+mod archive;
+
 use std::io::{self, BufRead, Read, Write};
 use std::ops::Range;
 #[cfg(not(feature = "profile"))]
@@ -218,8 +220,7 @@ fn main() -> Result<(), CoreError> {
             return Err("expected NTSC acceptance workload".into());
         }
         let range = window(route.frames.try_into()?, first, frames)?;
-        let (rom, script) =
-            route.load(|path| retroflux_libretro::read_archive_member(path, &[]))?;
+        let (rom, script) = route.load(|path| archive::read(path, LIMITS.max_content))?;
         let name = format!("{}/{}", route.suite, route.id);
         let content = Content::Bytes(&rom);
         if let Some(repeat) = repeat {

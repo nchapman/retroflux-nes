@@ -1,4 +1,6 @@
 //! Native SDK throughput, not a hardware correctness test. See `mise run bench:compare`.
+mod archive;
+
 #[path = "compat/bench.rs"]
 mod benchmark;
 mod compat;
@@ -71,8 +73,7 @@ fn main() -> Result<(), CoreError> {
         if route.mode != "ntsc" {
             return Err("expected NTSC workload".into());
         }
-        let (rom, frames) =
-            route.load(|path| retroflux_libretro::read_archive_member(path, &[]))?;
+        let (rom, frames) = route.load(|path| archive::read(path, limits.max_content))?;
         let name = format!("{}/{}", route.suite, route.id);
         bench::run::<Reference>(&name, Content::Bytes(&rom), Inputs::Replay(&frames))?.print()?;
     }

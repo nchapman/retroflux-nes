@@ -32,11 +32,11 @@ run = "cargo llvm-cov --locked --fail-under-lines 90 -p retroflux-nes --lib --te
 
 [tasks.profile]
 description = "Capture native release timings and NES work counters on frozen inputs"
-run = "sh tools/lab.sh profile capture --protocol positional --local retroflux.local.toml --suite ntsc --source examples/compat/mod.rs --source examples/compat/bench.rs"
+run = "sh tools/lab.sh profile capture --source examples/archive/mod.rs --protocol positional --local retroflux.local.toml --suite ntsc --source examples/compat/mod.rs --source examples/compat/bench.rs"
 
 [tasks."bench:compare"]
 description = "Compare native frame timings against a trusted local Git revision"
-run = "sh tools/lab.sh bench-compare --source examples/compat/mod.rs --source examples/compat/bench.rs"
+run = "sh tools/lab.sh bench-compare --source examples/archive/mod.rs --source examples/compat/mod.rs --source examples/compat/bench.rs"
 
 [tasks.lint]
 description = "Require the shared emulator lints on all targets and features"

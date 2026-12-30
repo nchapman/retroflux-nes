@@ -1,5 +1,7 @@
 //! Read a complete, private acceptance workload from pinned Lab.
 
+mod archive;
+
 use std::io::{self, Read, Write};
 
 use native_retroflux_nes::{
@@ -27,7 +29,7 @@ fn workload(input: impl Read) -> Result<Vec<Route>, CoreError> {
 }
 
 fn replay(row: &Route) -> Result<Rows, CoreError> {
-    let (rom, mut movie) = row.open(|path| retroflux_libretro::read_archive_member(path, &[]))?;
+    let (rom, mut movie) = row.open(|path| archive::read(path, LIMITS.max_content))?;
     let mut session =
         NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
     let mut video = VideoCount::default();

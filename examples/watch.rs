@@ -1,4 +1,6 @@
 //! Replay one trusted Lab route through a one-based step, watching one RAM byte.
+mod archive;
+
 mod compat;
 mod diagnostics;
 
@@ -32,7 +34,8 @@ fn report(input: impl Read, offset: u64, through: u64) -> Result<Value, CoreErro
     if !(1..=route.frames).contains(&through) {
         return Err("through frame outside recording".into());
     }
-    let (rom, mut movie) = route.open(|path| retroflux_libretro::read_archive_member(path, &[]))?;
+    let (rom, mut movie) =
+        route.open(|path| archive::read(path, diagnostics::LIMITS.max_content))?;
     let mut session =
         NativeSession::<Core>::load_with_options(Content::Bytes(&rom), compat::OPTIONS)?;
     let target = session

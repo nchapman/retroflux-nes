@@ -2,7 +2,7 @@
 use retroflux_sdk::{Content, CoreError, Load};
 use retroflux_test_host::workload::{self, Limits, Route};
 
-const OPTIONS: &[(&str, &str)] = &[("retroflux_nes_audio", "reference")];
+pub(super) const OPTIONS: &[(&str, &str)] = &[("retroflux_nes_audio", "reference")];
 
 pub fn load(rom: &[u8]) -> Load<'_> {
     Load::content(Content::Bytes(rom)).options(OPTIONS)

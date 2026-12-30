@@ -100,6 +100,50 @@ fn selects_one_route_checks_bounds_and_stops_at_requested_input() {
 }
 
 #[test]
+fn repeated_queries_need_the_store_count_before_the_checkpoint() {
+    use retroflux_sdk::{Content, Location};
+    use retroflux_test_host::seek::{Limits, SeekIndex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = diagnostics::fixture(dir.path());
+    data["cases"].as_array_mut().unwrap().truncate(1);
+    let input = data.to_string();
+    let rom = std::fs::read(dir.path().join("fixture.nes")).unwrap();
+    let mut index = SeekIndex::<Core>::build(
+        &dir.path().join("fixture.rfr"),
+        Content::Bytes(&rom),
+        compat::OPTIONS,
+        Limits {
+            interval: 1,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let target = Location {
+        region: "cpu-ram",
+        offset: 0x12,
+    };
+    for end in [2, 1, 2] {
+        let cold = report(input.as_bytes(), target.offset, end as u64).unwrap();
+        let mut full = Watch::new(target);
+        let hit = index.observe(1, end, &mut full).unwrap();
+        assert_eq!(hit.skipped, 0);
+        assert_eq!(full.report(), cold["watch"]);
+        assert_eq!(hit.diagnostic.system_ram[0x12], cold["value"]);
+    }
+
+    // Same final RAM byte, but the store ordinal restarts after restore.
+    let mut tail = Watch::new(target);
+    let hit = index.observe(2, 2, &mut tail).unwrap();
+    assert_eq!(hit.skipped, 1);
+    let cold = report(input.as_bytes(), target.offset, 2).unwrap();
+    assert_eq!(hit.diagnostic.system_ram[0x12], cold["value"]);
+    assert!(
+        tail.last_store().unwrap().index < cold["watch"]["last_store"]["index"].as_u64().unwrap()
+    );
+}
+
+#[test]
 fn rejects_an_unlisted_case_even_with_valid_content_and_recording() {
     let dir = tempfile::tempdir().unwrap();
     let mut data = diagnostics::fixture(dir.path());

@@ -311,7 +311,6 @@ impl Apu {
         self.dmc = 0;
         self.tnd_enabled = 0;
         self.dmc_format = 0;
-        self.dmc_period = i64::from(DMC_TABLE[0]);
         self.dmc_acc = 1;
         self.dmc_bits = 0;
         self.dmc_shift = 0;
@@ -325,6 +324,7 @@ impl Apu {
         self.fcnt = 0;
         self.acc = 0;
         self.frame_irq = false;
+        self.dmc_irq = false;
         self.schedule();
     }
 
@@ -1717,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn dmc_restart_without_a_rate_write_uses_the_reset_rate() {
+    fn reset_keeps_the_dmc_rate_until_it_is_rewritten() {
         fn onset(previous_rate: u8) -> usize {
             let mut apu = Apu::power();
             write(&mut apu, 0x4010, previous_rate);
@@ -1731,7 +1731,7 @@ mod tests {
             apu.frame_end(8_000, &mut |_| 0xff);
             apu.samples.iter().position(|s| s.left != 0).unwrap()
         }
-        assert_eq!(onset(15), onset(0));
+        assert!(onset(15) < onset(0));
     }
 
     #[test]
@@ -1761,6 +1761,7 @@ mod tests {
         assert_eq!(apu.fhcnt, FHINC);
         assert_eq!(apu.fcnt, 0);
         assert!(!apu.frame_irq);
+        assert!(!apu.dmc_irq);
         assert_eq!(apu.dmc_format, 0);
         assert_eq!(apu.dmc_addr, 0);
         assert_eq!(apu.dmc_acc, 1);
@@ -1769,7 +1770,6 @@ mod tests {
         // Persist: the frame IRQ inhibit (set above), the filter, the output
         // position and the cartridge's expansion sound.
         assert_eq!(apu.irq_frame_mode, 1);
-        assert!(apu.dmc_irq);
         assert_eq!(apu.offs, 20);
         assert_eq!(apu.acc1, 99);
         assert_eq!(apu.mmc5.env, [0x8f, 0]);

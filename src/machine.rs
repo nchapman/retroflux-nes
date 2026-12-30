@@ -481,7 +481,9 @@ impl BusView<'_> {
     // The single-step test path instead advances after every instruction.
     fn execute<const FAST: bool>(&mut self, cpu: &mut Cpu) -> bool {
         self.ppu_event = self.ppu.deadline();
-        let mut next = self.wake();
+        let mut event = self.wake();
+        let mut line_start = self.cycle(self.ppu.line_start_after(0));
+        let mut next = event.min(line_start);
         for _ in 0..200_000 {
             if !FAST || self.poll_devices {
                 cpu.nmi_pending |= std::mem::take(&mut self.ppu.nmi_edge);
@@ -498,8 +500,9 @@ impl BusView<'_> {
                     self.run_oam_dma::<FAST>(page, cpu.ts);
                     cpu.ts += 512;
                 }
-                // Device writes can move sprite 0 and with it the next stop.
-                next = self.wake();
+                // Device access can bring the next stop forward.
+                event = self.wake();
+                next = event.min(line_start);
             }
             // Apart from self-jumps, foldable loops end in a relative branch.
             // The displacement from PC + 2 is still on the bus. A match is
@@ -513,15 +516,24 @@ impl BusView<'_> {
                 self.idle(cpu, next);
             }
             if !FAST || cpu.ts >= next {
-                let Some(upcoming) =
-                    self.ppu
-                        .advance_from(self.ppu_event, self.dots(cpu.ts), self.cart)
-                else {
-                    return true;
-                };
-                self.poll_devices = true;
-                self.ppu_event = upcoming;
-                next = self.wake();
+                if FAST && cpu.ts >= line_start {
+                    // Only the position matters: the raster catches up later.
+                    let dots = self.dots(cpu.ts);
+                    self.ppu.cross_line_start(dots);
+                    line_start = self.cycle(self.ppu.line_start_after(dots));
+                }
+                if !FAST || cpu.ts >= event {
+                    let Some(upcoming) =
+                        self.ppu
+                            .advance_from(self.ppu_event, self.dots(cpu.ts), self.cart)
+                    else {
+                        return true;
+                    };
+                    self.poll_devices = true;
+                    self.ppu_event = upcoming;
+                    event = self.wake();
+                }
+                next = event.min(line_start);
             }
             // No completed step before the first fetch, even if DMA carried
             // the CPU timestamp into this frame.
@@ -533,8 +545,12 @@ impl BusView<'_> {
     }
 
     fn wake(&self) -> u64 {
-        let event = self.ppu.cpu_deadline(self.cart);
-        (self.total_dots + u64::from(event)).div_ceil(3)
+        self.cycle(self.ppu.cpu_deadline(self.cart))
+    }
+
+    /// First CPU cycle at or past frame dot `dots`.
+    fn cycle(&self, dots: u32) -> u64 {
+        (self.total_dots + u64::from(dots)).div_ceil(3)
     }
 
     // The reference runs all bus operations of a CPU step before it
@@ -571,9 +587,14 @@ impl BusView<'_> {
             _ => None,
         };
         let wake = if status.is_some() {
-            (self.total_dots + u64::from(self.ppu_event)).div_ceil(3)
-        } else {
+            self.cycle(self.ppu_event)
+        } else if Cpu::counts_down(code) {
+            // Ends by itself, on any line.
             next
+        } else {
+            let limit = self.dots(cpu.hook_ts + u64::from(self.apu.until_hook()));
+            let event = self.ppu.idle_deadline(self.cart, self.dots(cpu.ts), limit);
+            self.cycle(event)
         };
         let hook = cpu.hook_ts;
         let deadline = wake.min(hook + u64::from(self.apu.until_hook()));
@@ -779,6 +800,7 @@ impl BusView<'_> {
                 self.apu.mmc5_write((addr & 0x1f) as u8, value, per_ts);
             }
             _ => {
+                self.ppu.settle_line_start(self.cart);
                 if self.cart.write_catches_up(addr, value, ts) {
                     self.cart.switch_nametable_early(addr, value);
                     let dots = self.dots(ts);
@@ -899,6 +921,8 @@ mod tests {
         m.ppu.pal[1] = 0x16;
         m.ppu.pal[2] = 0x2a;
         m.bus().write(0x2001, 0x0a, 0);
+        // Reach the line start in a step short enough to draw nothing there.
+        m.advance_ppu(3632);
         m.advance_ppu(3672);
         assert_eq!(m.ppu.dot_in_line(), 104);
     }
@@ -1045,11 +1069,12 @@ mod tests {
         m.bus().write(0x2001, 0x18, 2666);
         m.advance_ppu(2820);
         assert!(!m.cart.irq_level());
-        // Line 3's hook, dot 8791, is the first to fire once the tables differ.
+        // Line 2 is checked again when line 3 starts, at dot 8509. The tables
+        // differ by then.
         m.bus().write(0x2000, 0x08, 2820);
-        m.advance_ppu(2930);
+        m.advance_ppu(2836);
         assert!(!m.cart.irq_level(), "one dot short");
-        m.advance_ppu(2931);
+        m.advance_ppu(2837);
         assert!(m.cart.irq_level());
     }
 
@@ -1370,6 +1395,31 @@ mod tests {
     }
 
     #[test]
+    fn vram_writes_after_a_loop_match_single_steps_at_every_line_phase() {
+        let mut rom = cnrom_rom();
+        let code = [
+            0xa9, 0x0a, 0x8d, 1, 0x20, // render the background
+            0xe6, 0x10, 0xa5, 0x10, 0x8d, 7, 0x20, // replace the next tile to fetch
+            0xa2, 20, 0xca, 0xd0, 0xfd, // count down for most of a line
+            0x4c, 0x05, 0x80,
+        ];
+        rom.prg[..code.len()].copy_from_slice(&code);
+        rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        for (tile, rows) in rom.chr[..0x1000].chunks_mut(16).enumerate() {
+            rows[..8].fill(tile as u8);
+        }
+        let mut fast = Machine::new(&rom).unwrap();
+        fast.ppu.vram.fill(0);
+        let mut slow = fast.clone();
+        for frame in 0..8 {
+            fast.run_frame();
+            slow.run::<false>();
+            assert!(fast.snapshot() == slow.snapshot(), "frame {frame}");
+            assert_eq!(fast.ppu_frame(), slow.ppu_frame(), "frame {frame}");
+        }
+    }
+
+    #[test]
     fn scheduled_execution_matches_single_steps_across_dma_nmi_irq_and_reset() {
         let mut rom = cnrom_rom();
         let code = [
@@ -1385,7 +1435,11 @@ mod tests {
         ];
         rom.prg[..code.len()].copy_from_slice(&code);
         rom.prg[0x7ffa..].copy_from_slice(&[0x20, 0x80, 0, 0x80, 0x20, 0x80]);
-        for image in [rom, mmc3_irq_rom(0x08), mmc5_irq_rom(0x80)] {
+        // TC0690: the same program, with the counter enabled at $C002.
+        let mut taito = mmc3_irq_rom(0x08);
+        taito.mapper = 48;
+        taito.prg[0x600f..0x6011].copy_from_slice(&[0x02, 0xc0]);
+        for image in [rom, mmc3_irq_rom(0x08), taito, mmc5_irq_rom(0x80)] {
             let mut fast = Machine::new(&image).unwrap();
             let mut slow = fast.clone();
             for frame in 0..12 {
@@ -1487,7 +1541,7 @@ mod tests {
             0xa9, 0xa5, // LDA #$a5
             0x8d, 0xff, 0x3f, // STA $3fff (PPUDATA)
             0xa2, 1, // LDX #1
-            0xbd, 0xff, 0x3f, // LDA $3fff,X (dummy $3f00, then $4000)
+            0xbd, 0xff, 0x3e, // LDA $3eff,X (dummy $3e00, then $3f00)
             0xee, 0, 0x40, // INC $4000 (open bus $40, then writes $40 and $41)
             0x4c, 13, 0x80, // JMP $800d
         ];
@@ -1497,11 +1551,11 @@ mod tests {
         let (_, rows) = crate::registers::capture(|| machine.run_frame());
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[&0x2007].writes.seen_one, 0xa5);
-        assert_eq!(rows[&0x2000].reads.count, 1);
+        assert_eq!(rows[&0x2000].reads.count, 2);
         assert_eq!(rows[&0x2000].reads.seen_one, 0xa5);
         let apu = &rows[&0x4000];
-        assert_eq!(apu.reads.count, 2);
-        assert_eq!(apu.reads.seen_one, 0xa5 | 0x40);
+        assert_eq!(apu.reads.count, 1);
+        assert_eq!(apu.reads.seen_one, 0x40);
         assert_eq!(apu.writes.count, 2);
         assert_eq!(apu.writes.seen_one, 0x41);
         assert_eq!(apu.writes.seen_zero, !0x40);

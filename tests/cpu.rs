@@ -104,7 +104,7 @@ fn lax_absolute_y_charges_for_the_y_crossing() {
     bus.ram[0x2401] = 0x80;
     assert_eq!(cpu.step(&mut bus), 5);
     assert_eq!((cpu.a, cpu.x, cpu.p), (0x80, 0x80, N | I));
-    assert_eq!(&bus.events[4..], [Read(0x2301), Read(0x2401)]);
+    assert_eq!(&bus.events[4..], [Read(0x2501), Read(0x2401)]);
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn sound_hook_precedes_operands_and_accounts_for_dma_and_crossing_on_next_tick()
             Tick(4, 4),
             Read(0x8001),
             Read(0x8002),
-            Read(0xff01),
+            Read(0x0101),
             Read(1),
             Read(0x8003),
             Tick(7, 11),

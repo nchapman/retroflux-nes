@@ -486,6 +486,13 @@ impl Cartridge {
     /// registers on a reset pulse. Every other board, MMC5 included, only
     /// re-latches on a power cycle, so its state persists across reset.
     pub fn reset(&mut self) {
+        // The reference's CPU reset drops a line the cartridge still holds.
+        self.mmc3.irq = false;
+        self.banks.irq = false;
+        self.mmc5.irq_line = false;
+        if let Some(r) = &mut self.cycle {
+            r.irq = false;
+        }
         if self.mapper == 105
             && let Some(r) = &mut self.cycle
         {
@@ -546,12 +553,11 @@ impl Cartridge {
             95 => self.banks.switch_page_bits(value),
             118 => {
                 // A register covering two pages flushes after the first one.
-                if let Some(page) = self.mmc3.first_chr_page(addr, value)
-                    && page < 4
-                {
+                if let Some(page) = self.mmc3.first_chr_page(addr, value) {
                     let mut next = self.mmc3.clone();
                     next.write(addr, value);
-                    self.nt_base[page] = usize::from(next.chr_bank(page as u16 * 0x400) >> 7) << 10;
+                    self.banks
+                        .set_page_table(page, next.chr_bank(page as u16 * 0x400) >> 7 != 0);
                 }
             }
             _ => {}
@@ -566,13 +572,16 @@ impl Cartridge {
 
     #[inline]
     pub(crate) fn observes_ppu(&self) -> bool {
-        matches!(self.mapper, 9 | 10 | 95 | 96)
+        matches!(self.mapper, 9 | 10 | 95 | 96 | 118)
     }
 
     #[inline]
     pub(crate) fn observe_ppu(&mut self, addr: u16) {
         if self.observes_ppu() && self.banks.observe(self.mapper, addr) {
             self.sync_banks();
+        }
+        if self.mapper == 118 {
+            self.nt_base = [usize::from(self.banks.fetched_table()) << 10; 4];
         }
     }
 
@@ -769,11 +778,6 @@ impl Cartridge {
         {
             return self.chr[i];
         }
-        // Rendering always uses $2xxx, but PPUDATA can drive A12 high.
-        // FCEUmm fb919fb ppu.c and mmc3.c pass all 13 low bits to TKSPPU.
-        if addr >= 0x3000 && self.mapper == 118 {
-            return vram[self.nametable_offset(addr, vram.len())];
-        }
         let base = self.nt_base[(addr as usize >> 10) & 3];
         vram[base | (addr as usize & 0x3ff)]
     }
@@ -876,6 +880,12 @@ impl Cartridge {
 
     fn sync_banks(&mut self) {
         let len = self.chr_image().len();
+        if self.mapper == 118 {
+            for page in 0..8 {
+                let table = self.mmc3.chr_bank(page as u16 * 0x400) >> 7 != 0;
+                self.banks.set_page_table(page, table);
+            }
+        }
         if self.mapper == 5 {
             self.prg_base = self.mmc5.layout.map(|slot| match slot {
                 Mmc5Slot::Rom(base) if base & 0x1fff == 0 => base,
@@ -1128,10 +1138,9 @@ impl Cartridge {
         if self.mapper == 19 {
             return self.namco_ciram(addr) | within;
         }
-        // TxSROM selects a page on each nametable fetch, not via $A000.
+        // TxSROM keeps the table the last PPU access selected, not $A000's.
         if self.mapper == 118 {
-            let page = self.mmc3.chr_bank(addr & 0x1fff) >> 7;
-            return (usize::from(page) << 10) | within;
+            return (usize::from(self.banks.fetched_table()) << 10) | within;
         }
         let bank = match self.mirroring() {
             Mirroring::Horizontal => match table {

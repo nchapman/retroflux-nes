@@ -21,7 +21,8 @@ pub(super) struct Banks {
     chr: [u8; 8],
     mode: u8,
     // TC0690 scanline counter. PPU-latched boards use count instead
-    // for the two pattern selects (9/10) or last fetch page (95/96).
+    // for the two pattern selects (9/10) or last fetch page (95/96/118);
+    // 118 also keeps each CHR page's nametable bit in reload.
     reload: u8,
     count: u8,
     enabled: bool,
@@ -253,6 +254,17 @@ impl Banks {
         bit != fetched && bit != shown
     }
 
+    /// Mapper 118: record the nametable CHR page `page` selects when accessed.
+    pub(super) fn set_page_table(&mut self, page: usize, table: bool) {
+        self.reload = self.reload & !(1 << page) | u8::from(table) << page;
+    }
+
+    /// Mapper 118: the nametable the last PPU access selected. Until the next
+    /// one, it outlives a change to its CHR page.
+    pub(super) fn fetched_table(&self) -> bool {
+        self.reload >> (self.count & 7) & 1 != 0
+    }
+
     pub(super) fn observe(&mut self, mapper: u16, addr: u16) -> bool {
         let next = match mapper {
             9 | 10 if matches!(addr & 0xeff0, 0x0fd0 | 0x0fe0) => {
@@ -264,6 +276,10 @@ impl Banks {
                 }
             }
             95 if addr < 8192 => return self.fetch_page((addr >> 10) as u8),
+            118 => {
+                self.count = (addr >> 10) as u8 & 7;
+                return false;
+            }
             96 if addr & 0x3000 == 0x2000 => (addr >> 8) as u8 & 3,
             _ => return false,
         };

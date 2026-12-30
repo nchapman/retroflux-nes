@@ -227,24 +227,70 @@ fn x1_017_swaps_chr_halves_and_overlays_writes_only() {
 
 #[test]
 fn txsrom_selects_each_vram_page_from_chr_bit_seven() {
+    // The nametable each PPU access to $2000, $2400, $2800 and $2C00 selects.
+    fn tables(c: &mut Cartridge) -> [usize; 4] {
+        [0x2000, 0x2400, 0x2800, 0x2c00].map(|addr| {
+            c.observe_ppu(addr);
+            c.nametable_offset(addr, 2048)
+        })
+    }
     let mut c = pages(118);
     c.cpu_write(0x8000, 1, 0);
     c.cpu_write(0x8001, 0x86, 1);
     c.cpu_write(0xa000, 0, 2);
-    assert_eq!(c.nt_base, [0, 0, 1024, 1024]);
+    assert_eq!(tables(&mut c), [0, 0, 1024, 1024]);
     assert_eq!(c.ppu_read(0x800), 6);
     c.cpu_write(0x8000, 0x83, 3);
     c.cpu_write(0x8001, 0x89, 4);
-    assert_eq!(c.nt_base, [0, 1024, 0, 0]);
+    assert_eq!(tables(&mut c), [0, 1024, 0, 0]);
     let mut ram = [0; 2048];
+    c.observe_ppu(0x2402);
     c.nametable_write(0x2402, 13, &mut ram);
     assert_eq!(ram[1026], 13);
+    assert_eq!(
+        c.nametable_read(0x2002, &ram),
+        13,
+        "the table stays selected until the next access"
+    );
+    c.observe_ppu(0x2002);
     assert_eq!(c.nametable_read(0x2002, &ram), 0);
     c.cpu_write(0xe001, 0, 5);
     c.scanline_hook();
     assert!(c.irq_level());
     c.reset();
-    assert_eq!(c.nt_base, [0; 4]);
+    assert_eq!(tables(&mut c), [0; 4]);
+}
+
+#[test]
+fn txsrom_first_fetch_after_a_bank_write_keeps_the_old_table() {
+    let mut c = pages(118);
+    c.observe_ppu(0x2000);
+    c.cpu_write(0x8000, 0, 0);
+    // The machine catches the line up between the two halves of this write.
+    c.switch_nametable_early(0x8001, 0x80);
+    assert_eq!(c.nt_page(0x2000), 0);
+    c.observe_ppu(0x2000);
+    assert_eq!(c.nt_page(0x2000), 1024);
+}
+
+#[test]
+fn reset_drops_a_pending_cartridge_interrupt() {
+    for mapper in [4, 48, 118] {
+        let mut c = pages(mapper);
+        let (latch, enable) = if mapper == 48 {
+            c.cpu_write(0xc001, 0, 1);
+            (0xff, 0xc002)
+        } else {
+            (0, 0xe001)
+        };
+        c.cpu_write(0xc000, latch, 0);
+        c.cpu_write(0xc001, 0, 1);
+        c.cpu_write(enable, 0, 2);
+        c.scanline_hook();
+        assert!(c.irq_level(), "mapper {mapper}");
+        c.reset();
+        assert!(!c.irq_level(), "mapper {mapper}");
+    }
 }
 
 #[test]
@@ -413,8 +459,11 @@ fn txsrom_uses_upper_chr_slots_for_the_3000_mirror() {
     c.cpu_write(0x8000, 2, 0);
     c.cpu_write(0x8001, 0x80, 1);
     let mut ram = [0; 2048];
+    c.observe_ppu(0x3000);
     c.nametable_write(0x3000, 42, &mut ram);
+    c.observe_ppu(0x2000);
     assert_eq!(c.nametable_read(0x2000, &ram), 0);
+    c.observe_ppu(0x3000);
     assert_eq!(c.nametable_read(0x3000, &ram), 42);
 }
 

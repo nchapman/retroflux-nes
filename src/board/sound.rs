@@ -29,8 +29,7 @@ snapshot_record!(Expansion {
 impl Expansion {
     pub(super) fn valid(&self) -> bool {
         self.select < 14
-            // Slowest N163 interval (frequency 1, eight voices) plus one tick.
-            && self.phase.iter().all(|v| (0..=1 << 37).contains(v))
+            && self.phase.iter().all(|&v| i32::try_from(v).is_ok())
             && self.cursor.iter().all(|&v| v < 16)
     }
 
@@ -156,11 +155,14 @@ impl Expansion {
                 continue;
             }
             let length = 256 - u16::from(r[4] & 252);
+            // fb919fb n106.c keeps the interval and the phase in 32 bits, so a
+            // slow voice wraps instead of waiting its interval out.
             let interval =
-                (((48000u64 << 37) * voices as u64 * 45) / (frequency * 21477272)) as i64;
+                (((48000u64 << 37) * voices as u64 * 45) / (frequency * 21477272)) as i32;
+            let mut phase = self.phase[i] as i32;
             for tick in start..end {
-                if self.phase[i] >= interval {
-                    self.phase[i] -= interval;
+                if phase >= interval {
+                    phase = phase.wrapping_sub(interval);
                     self.position[i] = if u16::from(self.position[i]) + 1 >= length {
                         0
                     } else {
@@ -170,8 +172,32 @@ impl Expansion {
                 let addr = r[6].wrapping_add(self.position[i]);
                 let sample = (ram[usize::from(addr / 2)] >> ((addr & 1) * 4)) & 15;
                 apu.expansion_add(tick, (i64::from(sample) * volume) >> 19);
-                self.phase[i] += 32768;
+                phase = phase.wrapping_add(32768);
             }
+            self.phase[i] = i64::from(phase);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namco_phase_wraps_like_the_reference_on_a_slow_voice() {
+        // One voice, frequency 5, eight samples long. Its interval overflows
+        // 32 bits to a negative one, so the voice steps on every tick until
+        // its phase wraps below that.
+        let mut ram = [0; 128];
+        ram[120] = 5;
+        ram[124] = 248;
+        ram[127] = 15;
+        let mut sound = Expansion::default();
+        let mut apu = Apu::power();
+        let ts = (0..).find(|&ts| apu.expansion_end(ts) >= 16).unwrap();
+        sound.namco(&mut apu, ts, &ram, false);
+        assert_eq!(sound.cursor[0], 16);
+        assert_eq!(sound.position[7], 2);
+        assert_eq!(sound.phase[7], -1874536656);
     }
 }

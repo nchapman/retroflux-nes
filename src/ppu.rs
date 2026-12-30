@@ -121,6 +121,17 @@ pub struct Ppu {
     /// Colour emphasis in force when each scanline was finished.
     emph_lines: [u8; LINES],
     raster: Raster,
+    /// This line did not earn its scanline hook at the line end, so the
+    /// reference checks again at `ARM_DOT`. Never set at a frame boundary.
+    hook_retry: bool,
+    /// Frame dot up to which the reference drew the current line when it
+    /// started, or 0. Drawn only before a change that would show: until then
+    /// the whole line can still come from the row cache. Never set at a frame
+    /// boundary.
+    owed_start: u32,
+    /// End of the CPU step that crossed the latest line start, if the machine
+    /// reported it before catching the raster up. Reset with each frame.
+    line_crossing: u32,
     // Host output is absent from snapshots. Only a complete machine frame
     // can establish that the previous RGB buffer matches its index rows.
     rgb_valid: bool,
@@ -152,7 +163,7 @@ snapshot_record!(Ppu {
     pixels,
     emph_lines,
     raster,
-} skip { sprite_rows, colors, unlimited, extra_sprites, frame, rgb_valid, unchanged });
+} skip { hook_retry, owed_start, line_crossing, sprite_rows, colors, unlimited, extra_sprites, frame, rgb_valid, unchanged });
 
 /// Progressive scanline renderer: the current line is drawn in tile-sized chunks.
 #[derive(Clone, Debug)]
@@ -251,6 +262,9 @@ impl Ppu {
             sprite_rows: None,
             rgb_valid: false,
             unchanged: [false; LINES],
+            hook_retry: false,
+            owed_start: 0,
+            line_crossing: 0,
             raster: Raster {
                 armed_at: 0,
                 hook_pending: false,
@@ -287,6 +301,7 @@ impl Ppu {
         self.oam_addr = 0;
         self.oam_layout = 0;
         self.gen_latch = 0;
+        self.vram_buffer = 0;
         self.temp_addr = 0;
         self.refresh_addr = 0;
         self.vtoggle = 0;
@@ -392,6 +407,23 @@ impl Ppu {
         self.mapper_deadline(cart).min(self.sprite_zero_deadline())
     }
 
+    /// First dot after `dots` where a visible line is armed, or never.
+    pub(crate) fn line_start_after(&self, dots: u32) -> u32 {
+        let first = self.line_dot(0, ARM_DOT);
+        let line = (dots + DOTS_PER_LINE).saturating_sub(first) / DOTS_PER_LINE;
+        if self.ppudead == 0 && line < LINES as u32 - 1 {
+            first + line * DOTS_PER_LINE
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// The CPU step crossing the latest line start ended at `dots`. What the
+    /// new line draws at once depends on how far that step ran past it.
+    pub(crate) fn cross_line_start(&mut self, dots: u32) {
+        self.line_crossing = dots;
+    }
+
     /// Next line start with sprite 0 on it, or never. The hit check depends on
     /// how far the CPU step crossing that dot ran past it.
     fn sprite_zero_deadline(&self) -> u32 {
@@ -410,6 +442,23 @@ impl Ppu {
         }
     }
 
+    /// Where a loop without side effects must stop, given that something else
+    /// ends it at `limit`. No access can expose how the lines it crosses began,
+    /// except for the last one before it ends and those with sprite 0.
+    pub(crate) fn idle_deadline(&self, cart: &Cartridge, now: u32, limit: u32) -> u32 {
+        let end = self
+            .mapper_deadline(cart)
+            .min(self.sprite_zero_deadline())
+            .min(limit);
+        let first = self.line_dot(0, ARM_DOT);
+        if self.ppudead != 0 || end <= first {
+            return end;
+        }
+        let line = ((end - 1 - first) / DOTS_PER_LINE).min(LINES as u32 - 2);
+        let last = first + line * DOTS_PER_LINE;
+        if last > now { last } else { end }
+    }
+
     fn mapper_deadline(&self, cart: &Cartridge) -> u32 {
         let end = self.frame_dots();
         if self.ppudead != 0 {
@@ -419,8 +468,8 @@ impl Ppu {
             return NMI_DOT;
         }
         let first = match cart.mapper() {
-            4 | 76 | 118 | 119 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
-            4 | 76 | 118 | 119 => self.vis_base() + IRQ_DOT,
+            4 | 48 | 76 | 118 | 119 if self.dots < PRERENDER_HOOK => return PRERENDER_HOOK,
+            4 | 48 | 76 | 118 | 119 => self.vis_base() + IRQ_DOT,
             5 => self.vis_base() + LINE_HOOK_DOT,
             _ => return end,
         };
@@ -529,6 +578,7 @@ impl Ppu {
         }
         if off <= RENDER_DOT {
             self.raster.hook_pending = self.hook_enabled();
+            self.hook_retry = !self.raster.hook_pending;
             self.finish_line(n, cart);
         }
         if target < start + HRELOAD_DOT {
@@ -547,15 +597,26 @@ impl Ppu {
             return start + ARM_DOT;
         }
         self.dots = start + ARM_DOT;
+        if std::mem::take(&mut self.hook_retry) && self.hook_enabled() {
+            cart.scanline_hook();
+        }
         self.advance_line(n, target, cart);
         start + DOTS_PER_LINE
     }
 
     fn end_frame(&mut self, cart: &mut Cartridge) {
         if self.ppudead != 0 {
-            // Warm-up: the reference fills the whole image with the plain backdrop colour.
-            self.frame
-                .fill(self.colors.as_deref().unwrap_or(&COLORS)[0][0]);
+            // Warm-up: the reference fills the image with palette entry 0 and
+            // leaves the emphasis of the lines last drawn before a reset.
+            let colors = self.colors.as_deref().unwrap_or(&COLORS);
+            let crop = if self.frame.len() == WIDTH * HEIGHT {
+                CROP
+            } else {
+                0
+            };
+            for (row, &e) in self.frame.chunks_mut(WIDTH).zip(&self.emph_lines[crop..]) {
+                row.fill(colors[usize::from(e)][0]);
+            }
             self.ppudead -= 1;
         } else {
             self.convert();
@@ -568,6 +629,7 @@ impl Ppu {
             }
         }
         self.dots = 0;
+        self.line_crossing = 0;
     }
 
     // ----- progressive line drawing -----------------------------------------
@@ -575,6 +637,23 @@ impl Ppu {
     /// Bring the current scanline up to `dots` (frame dot): tiles the CPU has
     /// already reached are rendered with the state before the pending change.
     pub(crate) fn line_update(&mut self, dots: u32, cart: &mut Cartridge) {
+        self.settle_line_start(cart);
+        self.draw_to(dots, cart);
+    }
+
+    /// Draw what the reference drew when the current line started. Call before
+    /// anything that changes the picture without a catch-up of its own.
+    pub(crate) fn settle_line_start(&mut self, cart: &mut Cartridge) {
+        let dots = std::mem::take(&mut self.owed_start);
+        if dots != 0 {
+            // The reference leaves the scroll increment to a later catch-up.
+            self.raster.tofix = false;
+            self.draw_to(dots, cart);
+            self.raster.tofix = true;
+        }
+    }
+
+    fn draw_to(&mut self, dots: u32, cart: &mut Cartridge) {
         if self.raster.active {
             let lastpixel = dots as i32 - self.raster.armed_at;
             self.refresh_line(lastpixel, cart);
@@ -655,6 +734,7 @@ impl Ppu {
             self.raster.tofix = false;
         }
         self.raster.active = false;
+        self.owed_start = 0;
         if self.sprite_on() {
             self.copy_sprites();
         }
@@ -673,14 +753,20 @@ impl Ppu {
         }
         if n + 1 < LINES {
             self.arm(self.dots as i32);
-            // The reference catches the new line up to the CPU at once. That
-            // shows only once sprite 0's hit window opens: the lookahead can
-            // draw the hit's tile early, delaying the check to a later tile.
+            let target = if self.line_crossing >= self.dots {
+                self.line_crossing
+            } else {
+                target
+            };
+            // The reference catches the new line up to the CPU at once.
+            if target - self.dots >= 8 {
+                self.owed_start = target;
+            }
+            // The lookahead can draw a sprite 0 hit's tile early, which delays
+            // the check to a later tile.
             let window = i64::from(target) - i64::from(self.dots) - 16;
-            if window > i64::from(self.raster.sphitx) && self.raster.sphitx != NO_HIT {
-                self.raster.tofix = false;
-                self.line_update(target, cart);
-                self.raster.tofix = true;
+            if self.raster.sphitx != NO_HIT && window > i64::from(self.raster.sphitx) {
+                self.settle_line_start(cart);
             }
         }
     }
@@ -1173,6 +1259,7 @@ impl Ppu {
                 }
             }
             7 => {
+                self.settle_line_start(cart);
                 let tmp = self.refresh_addr & 0x3fff;
                 self.write_vram(tmp, v, cart);
                 if self.ctrl & 4 != 0 {
@@ -1403,6 +1490,41 @@ mod tests {
 
     fn row(ppu: &Ppu, y: usize) -> &[u32] {
         &ppu.frame[y * WIDTH..y * WIDTH + WIDTH]
+    }
+
+    #[test]
+    fn a_palette_write_leaves_what_the_line_start_drew() {
+        let (mut ppu, mut cart) = ready();
+        fill_tile(&mut cart, 0, 1, 1);
+        ppu.pal[5] = 0x16;
+        for table in ppu.vram.chunks_mut(0x400) {
+            table[..0x3c0].fill(1);
+            table[0x3c0..].fill(0x55);
+        }
+        ppu.write(1, 0x0a, 0, &mut cart);
+        let start = ppu.line_dot(100, ARM_DOT);
+        ppu.advance(start - 1, &mut cart);
+        // One step runs 32 dots into the line: four tiles, two of them offscreen.
+        ppu.advance(start + 32, &mut cart);
+        ppu.refresh_addr = 0x3f05 - 4;
+        ppu.write(7, 0x2a, start + 32, &mut cart);
+        assert_eq!(ppu.pal[5], 0x2a);
+        ppu.advance(FRAME_DOTS, &mut cart);
+        let line = row(&ppu, 101 - CROP);
+        assert!(line[..16].iter().all(|&c| c == COLORS[0][0x16]));
+        assert!(line[16..].iter().all(|&c| c == COLORS[0][0x2a]));
+    }
+
+    #[test]
+    fn reset_clears_the_read_buffer_and_keeps_the_last_emphasis_on_screen() {
+        let (mut ppu, mut cart) = ready();
+        ppu.write(1, 0xe0, 0, &mut cart);
+        ppu.advance(FRAME_DOTS, &mut cart);
+        ppu.vram_buffer = 9;
+        ppu.reset();
+        assert_eq!(ppu.read(7, 0, &mut cart), 0);
+        ppu.advance(FRAME_DOTS, &mut cart);
+        assert!(row(&ppu, 100).iter().all(|&c| c == COLORS[7][0]));
     }
 
     #[test]

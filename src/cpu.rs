@@ -989,7 +989,7 @@ mod tests {
                 Read(0x8001, 5),
                 Read(0xff, 5),
                 Read(0, 5),
-                Read(0xff01, 5),
+                Read(0x0101, 5),
                 Read(1, 6),
                 Read(0x8002, 6),
                 Tick(3, 8)
@@ -1109,6 +1109,16 @@ mod tests {
                     Read(0x2101, 5)
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn a_crossing_read_dummies_at_the_final_address_with_bit_8_flipped() {
+        for (hi, dummy, addr) in [(0x20, 0x2001, 0x2101), (0x21, 0x2301, 0x2201)] {
+            let (mut cpu, mut bus) = boot(&[0xbd, 0xff, hi]); // LDA abs,X
+            cpu.x = 2;
+            assert_eq!(cpu.step(&mut bus), 5);
+            assert_eq!(bus.events[4..], [Read(dummy, 4), Read(addr, 5)]);
         }
     }
 

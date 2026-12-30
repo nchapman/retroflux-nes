@@ -3,6 +3,11 @@
 use super::{CYC, Cpu};
 
 impl Cpu {
+    /// Whether `code` is a loop that leaves by itself once its register is 0.
+    pub(crate) fn counts_down(code: &[u8]) -> bool {
+        matches!(code, [0x88 | 0xca | 0xc8 | 0xe8, 0xd0, 0xfd, ..])
+    }
+
     /// Called at a loop head with no interrupt pending. The caller guarantees
     /// stable code and RAM and no device event or DMA before `deadline`.
     pub(crate) fn skip_idle(
@@ -18,8 +23,8 @@ impl Cpu {
             return false;
         }
 
-        if let [op @ (0x88 | 0xca | 0xc8 | 0xe8), 0xd0, 0xfd, ..] = *code {
-            return self.skip_counter(op, budget, open_bus);
+        if Self::counts_down(code) {
+            return self.skip_counter(code[0], budget, open_bus);
         }
 
         let mut next = self.clone();
@@ -133,7 +138,7 @@ impl Cpu {
             [0xac..=0xae | 0xcc | 0xcd | 0xec | 0x2c, lo, hi] => (u16::from_le_bytes([lo, hi]), 0),
             _ => return None,
         };
-        // Check both pages: a crossing indexed read also touches the base page.
+        // Check both pages, as a crossing indexed read touches a second one.
         let addr = base.wrapping_add(u16::from(index));
         if base >= 0x2000 || addr >= 0x2000 {
             return None;

@@ -93,12 +93,13 @@ impl Cpu {
         let addr = base.wrapping_add(index as u16);
         // Stores and RMW include the read in their base cycles, even when
         // the uncorrected address is already the final address.
-        if matches!(access, Access::Write) || (base ^ addr) & 0xff00 != 0 {
-            let dummy = retroflux_cpu::add_in_page(base, index);
-            bus.read(dummy, self.ts);
-            if matches!(access, Access::Read) {
-                self.ts += 1;
-            }
+        if matches!(access, Access::Write) {
+            bus.read(retroflux_cpu::add_in_page(base, index), self.ts);
+        } else if (base ^ addr) & 0xff00 != 0 {
+            // fb919fb x6502.c flips bit 8 of the final address, which is the
+            // unindexed page only when that page is even.
+            bus.read(addr ^ 0x100, self.ts);
+            self.ts += 1;
         }
         (base, addr)
     }

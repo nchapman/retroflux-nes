@@ -5,12 +5,12 @@ use super::{TestDir, build_export};
 use std::fs;
 
 use native_retroflux_nes::Core;
-use retroflux_input::ScriptedInput;
 use retroflux_libretro::{Directories, LibretroSession, MemoryRegion};
-use retroflux_runtime::{AvHistory, run_steps};
 use retroflux_sdk::host::{Host, SaveRam};
 use retroflux_sdk::{Button, Content, Load, Step};
-use retroflux_test_host::{AudioRecorder, FrameRecorder, TestHost};
+use retroflux_test_host::{
+    AudioRecorder, AvHistory, FrameRecorder, ScriptedInput, TestHost, run_steps,
+};
 
 /// Pad bytes that change every frame, as the NES reads them (A in bit 0).
 pub fn pads(frame: usize) -> [u8; 2] {

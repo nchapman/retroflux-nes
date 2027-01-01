@@ -1,5 +1,11 @@
 # Retroflux NES changelog
 
+## 0.4.0 — 2027-01-01
+
+- Correct sprite and scanline timing, DMC fetches, mapper interrupts and reset behavior.
+- Emulate the extra nametable RAM on four-screen MMC3 cartridges. Older save states for these cartridges no longer load.
+- Update the Retroflux SDK and Lab to `d8d51d9` and add Linux ARM64 builds (glibc 2.28+).
+
 ## 0.3.0 — 2026-12-29
 
 - Expand mapper coverage, add expansion audio and MMC5 extended backgrounds, and correct IRQ polling. Select the reference mixer before loading v0.2.1 states.

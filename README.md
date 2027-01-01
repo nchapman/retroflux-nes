@@ -37,10 +37,13 @@ Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
 Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM
 as a battery save; its 128-byte sound RAM belongs to save states only.
 
-**Moving from v0.2.1 to v0.3.0?** The older version uses reference audio and has
-no mixer setting. In v0.3.0, select `reference` under **Audio mixer** and
-reload the cartridge before loading an old state. The new default is
-`bandlimited`.
+**Upgrading to v0.4.0?** Older save states for four-screen MMC3 cartridges
+won't load because the core now saves their extra nametable RAM. Use an
+in-game save to carry progress over where available.
+
+For states from v0.2.1, select `reference` under **Audio mixer** and reload
+the cartridge before loading the state. The default changed to `bandlimited`
+in v0.3.0.
 
 ## Build and test
 
@@ -60,7 +63,7 @@ mise run build:export
 - `check` runs formatting, lints, Rust docs and tests, including [native vs.
   libretro comparisons](tests/parity.rs) on generated cartridges.
 - `doctor:public` checks metadata and public pins, not gameplay. The first
-  Lab run builds and caches revision `89f5a67` from GitHub with Cargo.
+  Lab run builds and caches revision `d8d51d9` from GitHub with Cargo.
 - `build:export` builds the locked release workspace under `target/release/`.
   Keep `Cargo.lock` committed.
 
@@ -123,7 +126,7 @@ an edited file.
 
 ## Development
 
-The native [Retroflux SDK](https://github.com/nchapman/retroflux-sdk/blob/89f5a67b81629aa1133f30fd260a24df1c7f2566/CORE_SDK.md)
+The native [Retroflux SDK](https://github.com/nchapman/retroflux-sdk/blob/d8d51d9d1b6ef8e4c197e51a0093dd13b701de80/CORE_SDK.md)
 adapter and libretro export share one Rust machine. Read the [architecture](PLAN.md)
 and [roadmap](ROADMAP.md) before implementing devices. For development only,
 set `RETROFLUX_LAB` to the absolute path of a trusted Lab executable to

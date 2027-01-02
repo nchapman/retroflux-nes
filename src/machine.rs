@@ -437,7 +437,9 @@ impl Machine {
         let ran = (self.cpu.ts - self.frame_end_ts) as u32;
         // A DMC DMA at the boundary extends the reference's timestamp; the PPU
         // does not run those cycles, so the dot origin follows the CPU.
-        let dma = self.apu.cartridge_frame_end(ran, &mut self.cart);
+        let dma = self
+            .apu
+            .cartridge_frame_end(ran, &mut self.cart, &mut self.open_bus);
         self.cpu.ts += u64::from(dma);
         self.cpu.hook_ts += u64::from(dma);
         #[cfg(feature = "profile")]
@@ -821,7 +823,8 @@ impl Bus for BusView<'_> {
         }
         self.poll_devices = true;
         let per_ts = (ts - self.frame_end_ts) as u32;
-        self.apu.sync(per_ts, &mut |a| self.cart.cpu_read(a))
+        self.apu
+            .sync(per_ts, &mut |a| self.cart.dmc_read(a, self.open_bus))
     }
 }
 

@@ -169,6 +169,44 @@ fn genie_leaves_mmc5_work_ram_alone_at_the_same_address() {
 }
 
 #[test]
+fn dmc_sample_drives_the_next_open_bus_opcode() {
+    // MMC5 with 8 KiB WRAM. Map ROM at $8000 and $C000, but leave $A000
+    // open by selecting an absent WRAM bank. Fetch one byte from $C040.
+    let mut rom = vec![0; 16 + 32768 + 8192];
+    rom[..11].copy_from_slice(b"NES\x1a\x02\x01\x50\x08\0\0\x07");
+    let mut put = |addr: usize, bytes: &[u8]| {
+        let at = 16 + addr - 0x8000;
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    put(
+        0xe000,
+        &[
+            0x78, 0xa2, 0xff, 0x9a, // SEI; initialize stack
+            0xa9, 3, 0x8d, 0, 0x51, // PRG mode 3
+            0xa9, 0x80, 0x8d, 0x14, 0x51, 0xa9, 4, 0x8d, 0x15, 0x51, 0xa9, 0x82, 0x8d, 0x16, 0x51,
+            0xa9, 1, 0x8d, 0x12, 0x40, // sample address
+            0xa9, 0, 0x8d, 0x13, 0x40, // one byte
+            0x4c, 0xfa, 0x9f,
+        ],
+    );
+    // DMC DMA runs after the NOP fetch. $EA keeps executing NOPs up to
+    // $C000; $00 executes BRK at $A000 instead. Each path sets a marker.
+    put(0x9ffa, &[0xa9, 0x10, 0x8d, 0x15, 0x40, 0xea]);
+    put(0xc000, &[0xa9, 0x11, 0x85, 0x12, 0x4c, 4, 0xc0]);
+    put(0xe100, &[0xa9, 0x22, 0x85, 0x12, 0x4c, 4, 0xe1]);
+    put(0xfffa, &[0, 0xe1, 0, 0xe0, 0, 0xe1]);
+    for (sample, patch, marker) in [(0xea, false, 0x11), (0, false, 0x22), (0xea, true, 0x22)] {
+        rom[16 + 0x4040] = sample;
+        let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+        if patch {
+            host.session_mut().set_cheat(0, true, "AAGGAA").unwrap(); // $C040 -> $00
+        }
+        host.run_frames(2).unwrap();
+        assert_eq!(byte(&host, 0x12), marker, "sample={sample}, patch={patch}");
+    }
+}
+
+#[test]
 fn restore_keeps_current_codes_outside_the_snapshot() {
     let rom = counter::counter_rom();
     for context in [StateContext::Normal, StateContext::Rollback] {

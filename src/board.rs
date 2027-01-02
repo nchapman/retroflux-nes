@@ -861,6 +861,15 @@ impl Cartridge {
         self.read_prg(addr).unwrap_or(0)
     }
 
+    /// DMC fetches use CPU-visible cartridge data and leave it on the bus
+    /// (FCEUmm fb919fb, x6502.c X6502_DMR). An open MMC5 slot drives nothing.
+    pub(crate) fn dmc_read(&self, addr: u16, open_bus: &mut u8) -> u8 {
+        if self.cpu_mapped(addr) {
+            *open_bus = self.cpu_read(addr);
+        }
+        *open_bus
+    }
+
     /// Program fetch after the CPU bus has excluded low memory.
     #[inline(always)]
     pub(crate) fn read_prg(&self, addr: u16) -> Option<u8> {

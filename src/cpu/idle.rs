@@ -13,7 +13,7 @@ impl Cpu {
     pub(crate) fn skip_idle(
         &mut self,
         code: &[u8],
-        ram: &[u8; 2048],
+        ram: &impl crate::ram::Ram,
         open_bus: &mut u8,
         deadline: u64,
         status: Option<u8>,
@@ -33,8 +33,8 @@ impl Cpu {
             [0x6c, lo, hi, ..] if hi < 0x20 => {
                 // Indirect JMP wraps within the pointer's page.
                 let page = usize::from(hi & 7) << 8;
-                let low = ram[page | usize::from(lo)];
-                let high = ram[page | usize::from(lo.wrapping_add(1))];
+                let low = ram.load(page | usize::from(lo));
+                let high = ram.load(page | usize::from(lo.wrapping_add(1)));
                 if u16::from_le_bytes([low, high]) != self.pc {
                     return false;
                 }
@@ -107,7 +107,12 @@ impl Cpu {
 
     /// Each accepted instruction is idempotent and leaves its addressing
     /// registers intact, so one evaluation describes every iteration.
-    fn idle_read(&mut self, insn: &[u8], ram: &[u8; 2048], status: Option<u8>) -> Option<u64> {
+    fn idle_read(
+        &mut self,
+        insn: &[u8],
+        ram: &impl crate::ram::Ram,
+        status: Option<u8>,
+    ) -> Option<u64> {
         // PPUSTATUS is eligible only if the caller proved there are no
         // read side effects left and capped the deadline at the next PPU event.
         match *insn {
@@ -122,9 +127,12 @@ impl Cpu {
         Some(4)
     }
 
-    fn idle_ram(&mut self, insn: &[u8], ram: &[u8; 2048]) -> Option<u64> {
+    fn idle_ram(&mut self, insn: &[u8], ram: &impl crate::ram::Ram) -> Option<u64> {
         let pointer = |zp: u8| {
-            u16::from_le_bytes([ram[usize::from(zp)], ram[usize::from(zp.wrapping_add(1))]])
+            u16::from_le_bytes([
+                ram.load(usize::from(zp)),
+                ram.load(usize::from(zp.wrapping_add(1))),
+            ])
         };
         let (base, index) = match *insn {
             [] => return Some(0),
@@ -143,7 +151,7 @@ impl Cpu {
         if base >= 0x2000 || addr >= 0x2000 {
             return None;
         }
-        let value = ram[usize::from(addr & 0x7ff)];
+        let value = ram.load(usize::from(addr & 0x7ff));
         let op = insn[0];
         match op {
             0x24 | 0x2c => self.bit(value),

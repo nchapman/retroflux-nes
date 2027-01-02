@@ -78,7 +78,8 @@ fn player_one_a_changes_the_export_probe_window() {
         clean.run_frames(1).unwrap();
         wrong.run_frames(1).unwrap();
         for (host, pad) in [(&clean, 0), (&wrong, 1)] {
-            assert_eq!(host.session().system_ram()[1], pad);
+            let map = host.session().memory_map().unwrap();
+            assert_eq!(map.view(host.session()).unwrap().read("", 1), Some(pad));
             assert_eq!(host.session().battery()[1].get(), pad);
         }
         assert!(clean.capture_state().unwrap() != wrong.capture_state().unwrap());

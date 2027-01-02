@@ -38,8 +38,8 @@ fn export_matches_native_through_input_reset_snapshots_and_battery() {
         p.session
             .read_memory(&mut p.exported.host(), MemoryRegion::VideoRam)
             .unwrap(),
-        Vec::<u8>::new(),
-        "no video RAM view is published"
+        vec![0; 2048],
+        "power-on CIRAM"
     );
 
     // Input reaches the picture, the sound and both memories alike.
@@ -59,7 +59,7 @@ fn export_matches_native_through_input_reset_snapshots_and_battery() {
         "the pulse is audible"
     );
     let pad = pads(79)[0];
-    assert_eq!(p.native.session().system_ram()[1], pad);
+    assert_eq!(p.cpu_byte(1), pad);
     assert_eq!(p.native.session().battery()[1].get(), pad);
     // The program counts from its fourth vblank: 80 frames make 76.
     let counter = p.counter();

@@ -32,6 +32,43 @@ with live battery data intact. The generic `LibretroSession` loader still
 stops on rejection, so [the restore probe](../tools/export-host/tests/restore.rs)
 checks recovery directly through the built library's C entry points.
 
+## Live RAM and address maps
+
+Native hosts should retain `let map = session.memory_map()?;` for one load
+and reacquire `let view = map.view(&session)?;` between steps. Use
+`view.system_ram().bytes()` and `view.video_ram().bytes()` for snapshots.
+The legacy `session.system_ram()` and `session.video_ram()` slices are empty:
+borrowed bytes cannot safely alias writable SDK cells. The default standalone
+`Ppu::power()` still exposes `vram` as a `[u8; 2048]`.
+
+| Space | Range | Backing |
+| --- | --- | --- |
+| `""` | `$0000–$1FFF` | System RAM; select `$1E000`, disconnect `$1800`, index `address & $07FF` |
+| `CIRAM` | `$10000–$107FF` | Video RAM; subtract `$10000` for the physical offset, not a PPU address |
+
+Both descriptors have offset zero and share their live allocation with the
+corresponding libretro memory ID. Only access these bytes on the owner thread
+between calls, from load until unload. Reset keeps both chips; a successful
+restore writes their saved bytes in place. `src/ram.rs` detaches machine
+clones so even a late rejection cannot publish partial writes. Neither chip
+adds fields to the state format.
+
+FCEUmm `fb919fb` exposes CPU RAM via the standard ID and NTARAM via a
+descriptor, not a video ID. Here the explicit `CIRAM` space avoids guessing
+how the board maps PPU pages. It excludes extra four-screen RAM, ExRAM,
+pattern tables, palettes and OAM. No switched CPU window, including a
+cartridge save window, is advertised. RetroArch `826f279` copies descriptors
+in `runloop.c`; its cheat search sees one system RAM range, not four copies.
+Its `memdesc_find` ignores space names. The synthetic CIRAM base and the
+CPU mask's extra bit make both chips reachable by numeric address.
+A partial map can leave gaps for achievement clients that prefer descriptors
+over standard IDs. This is not an achievement compatibility claim.
+
+`tests/headless.rs` uses generated cartridges to check host writes through a
+CPU mirror, buffered PPUDATA reads, live display changes with warm row caches
+and retained handles through reset, option changes and good and bad restores.
+The parity tests compare both RAM IDs against native views each frame.
+
 ## Rollback checkpoints
 
 Native `Rollback` bytes are the fixed-width little-endian machine record

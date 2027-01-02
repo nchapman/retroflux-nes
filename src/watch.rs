@@ -1,8 +1,8 @@
 //! Only internal CPU RAM has a stable physical mapping in this pilot.
 use crate::Core;
 use retroflux_sdk::{
-    BankWindow, CoreError, Emulator, FrameContext, InspectMemory, Location, LogicalAddress,
-    MemoryRegion, ObservedEmulator, Step,
+    BankWindow, CoreError, FrameContext, InspectMemory, Location, LogicalAddress, MemoryRegion,
+    ObservedEmulator, Step,
 };
 use retroflux_trace::watch::Watch;
 
@@ -32,9 +32,8 @@ impl InspectMemory for Core {
         if location.region != RAM.name {
             return None;
         }
-        self.system_ram()
-            .get(usize::try_from(location.offset).ok()?)
-            .copied()
+        self.machine
+            .peek_ram(usize::try_from(location.offset).ok()?)
     }
 }
 
@@ -90,6 +89,8 @@ mod tests {
             space: "cpu",
             address,
         };
+        let map = session.memory_map().unwrap();
+        let view = map.view(&session).unwrap();
         for address in 0..0x2000 {
             assert_eq!(
                 session.resolve(logical(address)),
@@ -97,7 +98,7 @@ mod tests {
             );
             assert_eq!(
                 session.peek_logical(logical(address)),
-                Some(session.system_ram()[address as usize & 0x7ff])
+                view.read("", address as usize)
             );
         }
         for address in [0x2000, 0x2002, 0x4016, 0x6000, u64::MAX] {

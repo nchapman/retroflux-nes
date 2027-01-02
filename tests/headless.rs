@@ -3,6 +3,17 @@ use retroflux_sdk::host::AvSink;
 use retroflux_sdk::{AvInfo, Content, Load, NativeSession};
 use retroflux_test_host::{AudioRecorder, FrameRecorder, TestHost};
 
+fn system_ram(host: &TestHost<Core>) -> Vec<u8> {
+    host.session()
+        .memory_map()
+        .unwrap()
+        .layout()
+        .system
+        .as_ref()
+        .unwrap()
+        .snapshot()
+}
+
 /// Build a minimal NROM image whose reset code writes a palette entry, enables
 /// background + sprites, and spins. NMI/IRQ vector to an RTI.
 fn tiny_rom() -> Vec<u8> {
@@ -82,14 +93,14 @@ fn first_reset_reads_use_live_battery_and_new_input_on_both_ports() {
     let a = Button::A.control();
     host.input.push([((0, a), 1)].into_iter().collect());
     host.run_frames(1).unwrap();
-    assert_eq!(&host.session().system_ram()[..3], &[0, 1, 0]);
+    assert_eq!(&system_ram(&host)[..3], &[0, 1, 0]);
     let checkpoint = host.capture_state().unwrap();
     host.restore_save_ram(&vec![0x55; 8192]).unwrap();
     host.restore_state(&checkpoint).unwrap();
     host.reset().unwrap();
     host.input.push([((1, a), 1)].into_iter().collect());
     host.run_frames(1).unwrap();
-    assert_eq!(&host.session().system_ram()[..3], &[0x55, 0, 1]);
+    assert_eq!(&system_ram(&host)[..3], &[0x55, 0, 1]);
 }
 
 #[test]
@@ -256,12 +267,13 @@ fn failed_restore_leaves_live_ram_and_the_entire_core_record_untouched() {
     let mut bad = vec![0; core.state_bytes()];
     core.serialize(&mut bad).unwrap();
     core.unserialize(&live).unwrap();
-    let ram = core.system_ram().to_vec();
+    let system = core.memory_layout().system.unwrap();
+    let ram = system.snapshot();
     assert_eq!(ram[0x10], 0);
     *bad.last_mut().unwrap() = 2; // last flag, after RAM and cartridge data
     for len in [0, 16, bad.len() / 2, bad.len() - 1, bad.len()] {
         assert!(core.unserialize(&bad[..len]).is_err());
-        assert_eq!(core.system_ram(), ram);
+        assert_eq!(system.snapshot(), ram);
         let mut after = vec![0; live.len()];
         core.serialize(&mut after).unwrap();
         assert!(after == live);
@@ -286,12 +298,12 @@ fn mmc1_host_battery_replaces_only_the_saved_bank_after_restore() {
     let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
     host.restore_save_ram(&vec![0xaa; 8192]).unwrap();
     host.run_frames(1).unwrap();
-    assert_eq!(&host.session().system_ram()[..2], &[0x37, 0xaa]);
+    assert_eq!(&system_ram(&host)[..2], &[0x37, 0xaa]);
     let saved = host.capture_state().unwrap();
     host.restore_save_ram(&vec![0x55; 8192]).unwrap();
     host.restore_state(&saved).unwrap();
     host.run_frames(1).unwrap();
-    assert_eq!(&host.session().system_ram()[..2], &[0x37, 0x55]);
+    assert_eq!(&system_ram(&host)[..2], &[0x37, 0x55]);
     assert!(host.session().battery().iter().all(|c| c.get() == 0x55));
 }
 
@@ -326,10 +338,10 @@ fn trainer_seeds_work_ram_only_at_power_on() {
             host.restore_save_ram(&vec![0xaa; 8192]).unwrap();
         }
         host.run_frames(1).unwrap();
-        assert_eq!(&host.session().system_ram()[..4], &[0, 0x37, 0x92, 0]);
+        assert_eq!(&system_ram(&host)[..4], &[0, 0x37, 0x92, 0]);
         host.reset().unwrap();
         host.run_frames(1).unwrap();
-        assert_eq!(&host.session().system_ram()[..4], &[0, 0x38, 0x92, 0]);
+        assert_eq!(&system_ram(&host)[..4], &[0, 0x38, 0x92, 0]);
         assert!(host.session().battery().iter().all(|c| c.get() == 0xaa));
     }
 }
@@ -351,7 +363,7 @@ fn fresh_battery_starts_with_the_trainer_before_the_first_frame() {
     let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
     assert_eq!(host.session().battery()[0x1000].get(), 0x37);
     host.run_frames(1).unwrap();
-    assert_eq!(&host.session().system_ram()[..4], &[0, 0x37, 0x92, 0]);
+    assert_eq!(&system_ram(&host)[..4], &[0, 0x37, 0x92, 0]);
     assert_eq!(host.session().battery()[0x1000].get(), 0x38);
 }
 
@@ -362,7 +374,7 @@ fn host_save_takes_precedence_over_overlapping_trainer_bytes() {
     let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
     host.restore_save_ram(&vec![0xaa; 8192]).unwrap();
     host.run_frames(1).unwrap();
-    assert_eq!(&host.session().system_ram()[..4], &[0xaa; 4]);
+    assert_eq!(&system_ram(&host)[..4], &[0xaa; 4]);
     assert_eq!(host.session().battery()[0x1000].get(), 0xab);
 }
 
@@ -432,4 +444,97 @@ fn temporary_checkpoints_resume_the_machine_and_its_live_battery() {
             assert!(trial.capture_state().unwrap() == clean.capture_state().unwrap());
         }
     }
+}
+
+#[test]
+fn live_cpu_and_ciram_are_the_bus_storage_across_transitions() {
+    let mut rom = tiny_rom();
+    let code = [
+        0xa9, 0x24, 0x8d, 6, 0x20, 0xa9, 0, 0x8d, 6, 0x20, // PPU $2400 (vertical)
+        0xad, 7, 0x20, 0xad, 7, 0x20, 0x85, 1, // buffered read -> $01
+        0xad, 0, 0x18, 0x8d, 7, 0x20, // CPU mirror $1800 -> PPU $2402
+        0x4c, 0x18, 0x80, // spin
+    ];
+    rom[16..][..code.len()].copy_from_slice(&code);
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let map = host.session().memory_map().unwrap();
+    let layout = map.layout();
+    let cpu = layout.system.as_ref().expect("live CPU RAM").cells();
+    let video = layout.video.as_ref().expect("live CIRAM").cells();
+    assert_eq!((cpu.len(), video.len()), (2048, 2048));
+    assert_eq!(layout.achievements, None);
+    assert_eq!(layout.descriptors.len(), 2);
+    for address in 0..0x2000 {
+        let (d, index) = map.resolve("", address).unwrap();
+        assert!(d.flags.system_ram);
+        assert_eq!(index, address & 0x7ff);
+    }
+    for address in [0x2000, 0x6000, 0x8000, 0xffff, 0x10000] {
+        assert!(map.resolve("", address).is_none());
+    }
+    assert!(map.resolve("CIRAM", 0).is_none());
+    assert!(map.resolve("CIRAM", 0x107ff).unwrap().0.flags.video_ram);
+    assert!(map.resolve("CIRAM", 0x10800).is_none());
+    assert!(map.resolve("ppu", 0x2400).is_none());
+    for byte in [0x36, 0x57] {
+        host.reset().unwrap();
+        cpu[0].set(byte);
+        video[0x400].set(!byte);
+        let view = map.view(host.session()).unwrap();
+        assert_eq!(view.read("", 0x1800), Some(byte));
+        assert_eq!(view.read("CIRAM", 0x10400), Some(!byte));
+        host.run_frames(1).unwrap();
+        assert_eq!((cpu[1].get(), video[0x402].get()), (!byte, byte));
+        let saved = host.capture_state().unwrap();
+        cpu[0].set(0);
+        video[0x400].set(0);
+        let before = host.capture_state().unwrap();
+        let mut bad = saved.clone();
+        *bad.last_mut().unwrap() = 2; // invalid final bool, after both RAM fields
+        assert!(host.restore_state(&bad).is_err());
+        assert!(before == host.capture_state().unwrap());
+        assert_eq!((cpu[0].get(), video[0x400].get()), (0, 0));
+        host.session_mut()
+            .set_option("retroflux_nes_palette", "grayscale")
+            .unwrap();
+        host.restore_state(&saved).unwrap();
+        assert!(saved == host.capture_state().unwrap());
+        assert_eq!((cpu[0].get(), video[0x400].get()), (byte, !byte));
+        host.run_frames(1).unwrap(); // apply the pending live option
+        let again = host.session().memory_map().unwrap();
+        assert!(std::ptr::eq(
+            cpu,
+            again.layout().system.as_ref().unwrap().cells()
+        ));
+        assert!(std::ptr::eq(
+            video,
+            again.layout().video.as_ref().unwrap().cells()
+        ));
+    }
+}
+
+#[test]
+fn host_tile_edit_reaches_the_next_render_even_with_warm_row_caches() {
+    let mut rom = tiny_rom();
+    let code = [
+        0xa9, 0x3f, 0x8d, 6, 0x20, 0xa9, 0, 0x8d, 6, 0x20, // palette
+        0xa9, 0x0f, 0x8d, 7, 0x20, 0xa9, 0x30, 0x8d, 7, 0x20, // black, white
+        0xa9, 0, 0x8d, 6, 0x20, 0x8d, 6, 0x20, // scroll origin
+        0xa9, 0x0a, 0x8d, 1, 0x20, // background on
+        0x4c, 0x21, 0x80,
+    ];
+    rom[16..][..code.len()].copy_from_slice(&code);
+    let chr = 16 + 0x4000;
+    rom[chr + 16..chr + 24].fill(0xff); // tile 1: solid foreground
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let map = host.session().memory_map().unwrap();
+    let tile = &map.layout().video.as_ref().unwrap().cells()[10 * 32 + 10];
+    host.run_frames(5).unwrap();
+    let blank = host.video.last_frame().unwrap().data.to_vec();
+    tile.set(1);
+    host.run_frames(1).unwrap();
+    assert!(host.video.last_frame().unwrap().data != blank);
+    tile.set(0);
+    host.run_frames(1).unwrap();
+    assert!(host.video.last_frame().unwrap().data == blank);
 }

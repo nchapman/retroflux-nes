@@ -18,6 +18,7 @@ use crate::board::Cartridge;
 use crate::options::Palette;
 #[cfg(feature = "profile")]
 use crate::profile::{Counter, add};
+use crate::ram::{Chip, Ram};
 use crate::snapshot::snapshot_record;
 use crate::tables::{EMPHASIS, PALETTE};
 
@@ -67,9 +68,10 @@ const NO_SPRITE: u8 = 0x80;
 /// Sprite-0 hit tracker value when no sprite 0 candidate is on the line.
 const NO_HIT: u32 = 0x100;
 
-/// PPU register, raster and timing state.
+/// PPU register, raster and timing state. Standalone instances use an inline
+/// nametable array; the SDK machine supplies the host-visible allocation.
 #[derive(Clone, Debug)]
-pub struct Ppu {
+pub struct Ppu<R = [u8; 2048]> {
     /// $2000 control.
     pub ctrl: u8,
     /// $2001 mask.
@@ -87,7 +89,7 @@ pub struct Ppu {
     vram_buffer: u8,
     gen_latch: u8,
     /// 2 KiB nametable RAM.
-    pub vram: [u8; 2048],
+    pub vram: R,
     /// Palette RAM.
     pub pal: [u8; 32],
     /// Palette mirrors at $3F04/$3F08/$3F0C, kept apart from the backdrop copies.
@@ -138,7 +140,15 @@ pub struct Ppu {
     unchanged: [bool; LINES],
 }
 
-snapshot_record!(Ppu {
+macro_rules! ppu_record {
+    ($($fields:tt)*) => {
+        snapshot_record!(Ppu<Chip> $($fields)*);
+        #[cfg(test)]
+        snapshot_record!(Ppu $($fields)*);
+    };
+}
+
+ppu_record!({
     ctrl,
     mask,
     status,
@@ -231,6 +241,12 @@ impl Default for Ppu {
 impl Ppu {
     /// Power-on state.
     pub fn power() -> Self {
+        Self::with_vram([0; 2048])
+    }
+}
+
+impl<R: Ram> Ppu<R> {
+    pub(crate) fn with_vram(vram: R) -> Self {
         Self {
             ctrl: 0,
             mask: 0,
@@ -243,7 +259,7 @@ impl Ppu {
             refresh_addr: 0,
             vram_buffer: 0,
             gen_latch: 0,
-            vram: [0; 2048],
+            vram,
             pal: [0; 32],
             upal: [0; 3],
             oam: [0; 256],
@@ -892,7 +908,7 @@ impl Ppu {
             left = right;
 
             let nt = addr & 0x0fff;
-            let tile = cart.nametable_read(0x2000 | nt, &self.vram);
+            let tile = cart.read_nt(0x2000 | nt, &self.vram);
             let vadr = (u16::from(tile) << 4) | vofs;
             // fb919fb pputile.h resolves the pattern pointer before the
             // pattern hook: a latch affects the *following* tile.
@@ -906,7 +922,7 @@ impl Ppu {
                 // reuse it across a CPU access that can change RAM or banks.
                 if observed || x == firsttile || nt & 3 == 0 {
                     let a = 0x23c0 | (nt & 0x0c00) | ((nt >> 4) & 0x38) | ((nt >> 2) & 7);
-                    attr = cart.nametable_read(a, &self.vram) >> ((nt >> 4) & 4);
+                    attr = cart.read_nt(a, &self.vram) >> ((nt >> 4) & 4);
                 }
                 let (a, b) = cart.background_planes(vadr, sprite16);
                 ((attr >> (nt & 2)) & 3, a, b)
@@ -1219,7 +1235,7 @@ impl Ppu {
         if addr < 0x2000 {
             cart.ppu_read(addr)
         } else if addr < 0x3f00 {
-            cart.nametable_read(addr, &self.vram)
+            cart.read_nt(addr, &self.vram)
         } else {
             self.read_palette(addr)
         }
@@ -1330,7 +1346,7 @@ impl Ppu {
         if tmp < 0x2000 {
             cart.ppu_write(tmp, v);
         } else if tmp < 0x3f00 {
-            cart.nametable_write(tmp, v, &mut self.vram);
+            cart.write_nt(tmp, v, &mut self.vram);
         } else if tmp & 3 == 0 {
             let val = v & 0x3f;
             if tmp & 0xc == 0 {

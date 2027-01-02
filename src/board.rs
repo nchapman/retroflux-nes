@@ -777,6 +777,11 @@ impl Cartridge {
     /// page; other boards use their current nametable pages.
     #[inline]
     pub fn nametable_read(&self, addr: u16, vram: &[u8]) -> u8 {
+        self.read_nt(addr, vram)
+    }
+
+    #[inline]
+    pub(crate) fn read_nt<R: crate::ram::Ram + ?Sized>(&self, addr: u16, vram: &R) -> u8 {
         if let Some(i) = self.extra_nt(addr) {
             return self.chr[i];
         }
@@ -792,7 +797,7 @@ impl Cartridge {
             return self.chr[i];
         }
         let base = self.nt_base[(addr as usize >> 10) & 3];
-        vram[base | (addr as usize & 0x3ff)]
+        vram.load(base | (addr as usize & 0x3ff))
     }
 
     fn extra_nt(&self, addr: u16) -> Option<usize> {
@@ -802,6 +807,15 @@ impl Cartridge {
 
     /// Write a nametable byte at PPU `addr`; MMC5's fill page rejects writes.
     pub fn nametable_write(&mut self, addr: u16, value: u8, vram: &mut [u8]) {
+        self.write_nt(addr, value, vram);
+    }
+
+    pub(crate) fn write_nt<R: crate::ram::Ram + ?Sized>(
+        &mut self,
+        addr: u16,
+        value: u8,
+        vram: &mut R,
+    ) {
         if self.mapper == 5 {
             self.mmc5_nametable_write(addr, value, vram);
             return;
@@ -817,8 +831,8 @@ impl Cartridge {
         if self.external_nt(addr).is_some() {
             return;
         }
-        let off = self.nametable_offset(addr, vram.len());
-        vram[off & 0x7ff] = value;
+        let off = self.nametable_offset(addr, vram.capacity());
+        vram.store(off & 0x7ff, value);
     }
 
     /// Contiguous pattern pages shared by all fetch paths.

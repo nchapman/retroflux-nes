@@ -121,9 +121,11 @@ fn indexed_loop_keeps_updating_both_pages() {
 
     let mut host = TestHost::<Core>::load(retroflux_sdk::Content::Bytes(&cpu_probe())).unwrap();
     host.run_frames(2).unwrap();
-    let before = host.session().system_ram()[0x200..0x300].to_vec();
+    let map = host.session().memory_map().unwrap();
+    let system = map.layout().system.as_ref().unwrap();
+    let before = system.snapshot()[0x200..0x300].to_vec();
     host.run_frames(1).unwrap();
-    let ram = host.session().system_ram();
+    let ram = system.snapshot();
     let counters = &ram[0x200..0x300];
     assert!(counters.iter().zip(before).all(|(&now, old)| now != old));
     // A frame can end between the INC and STA for one index.

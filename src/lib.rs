@@ -1,7 +1,7 @@
 //! Native SDK adapter for the NES machine.
 //!
 //! [`Core`] runs one `Machine` and publishes what the host owns:
-//! the 2 KiB system RAM as a memory view, the cartridge's battery window as
+//! live 2 KiB CPU and nametable chips, the cartridge's battery window as
 //! save RAM (copied in before and out after every frame), and a versioned
 //! snapshot of everything but the ROM images and the frame output. A snapshot
 //! is validated against the loaded content before anything changes, so a
@@ -13,6 +13,7 @@ mod machine;
 mod options;
 #[cfg(feature = "profile")]
 pub mod profile;
+mod ram;
 #[cfg(feature = "registers")]
 pub mod registers;
 mod snapshot;
@@ -33,7 +34,7 @@ use machine::Machine;
 use options::{Display, Settings};
 use retroflux_sdk::{
     AvInfo, CoreError, CoreInfo, CoreOption, Emulator, FrameContext, InputDescriptor, LoadConfig,
-    LoadContent, PixelFormat, Region, StateSupport, Step, Video,
+    LoadContent, MemoryLayout, PixelFormat, Region, StateSupport, Step, Video,
 };
 
 /// The NES core: one deterministic machine behind the SDK.
@@ -165,8 +166,8 @@ impl Emulator for Core {
         self.run(frame, Machine::run_frame)
     }
 
-    fn system_ram(&self) -> &[u8] {
-        self.machine.system_ram()
+    fn memory_layout(&self) -> MemoryLayout {
+        self.machine.memory_layout()
     }
 
     fn save_ram_bytes(&self) -> usize {

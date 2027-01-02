@@ -433,11 +433,15 @@ impl Cartridge {
     }
 
     #[inline]
-    pub(super) fn mmc5_nametable_read(&self, addr: u16, vram: &[u8]) -> u8 {
+    pub(super) fn mmc5_nametable_read<R: crate::ram::Ram + ?Sized>(
+        &self,
+        addr: u16,
+        vram: &R,
+    ) -> u8 {
         let within = addr as usize & 0x3ff;
         match self.mmc5.nt >> ((addr as usize >> 9) & 6) & 3 {
-            0 => vram[within],
-            1 => vram[0x400 + within],
+            0 => vram.load(within),
+            1 => vram.load(0x400 + within),
             2 => self.ex_ram[within],
             _ => self.mmc5_fill(within),
         }
@@ -456,11 +460,16 @@ impl Cartridge {
         }
     }
 
-    pub(super) fn mmc5_nametable_write(&mut self, addr: u16, value: u8, vram: &mut [u8]) {
+    pub(super) fn mmc5_nametable_write<R: crate::ram::Ram + ?Sized>(
+        &mut self,
+        addr: u16,
+        value: u8,
+        vram: &mut R,
+    ) {
         let within = addr as usize & 0x3ff;
         match self.mmc5.nt >> ((addr as usize >> 9) & 6) & 3 {
-            0 => vram[within] = value,
-            1 => vram[0x400 + within] = value,
+            0 => vram.store(within, value),
+            1 => vram.store(0x400 + within, value),
             2 => self.ex_ram[within] = value,
             _ => {}
         }

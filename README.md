@@ -64,6 +64,15 @@ For states from v0.2.1, select `reference` under **Audio mixer** and reload
 the cartridge before loading the state. The default changed to `bandlimited`
 in v0.3.0.
 
+## Live memory
+
+The libretro system and video RAM IDs expose two writable 2 KiB chips. The
+CPU's internal RAM repeats four times at `$0000–$1FFF`. Video RAM is the
+console's physical nametable RAM (CIRAM), **not** a flat PPU bus. The
+[static map](docs/quality.md#live-ram-and-address-maps) omits switched pages
+and cartridge windows. Battery saves still use the separate save RAM ID.
+The core makes no achievement support declaration.
+
 ## Build and test
 
 From the checkout root, use [mise](https://mise.jdx.dev/), Python 3, a POSIX

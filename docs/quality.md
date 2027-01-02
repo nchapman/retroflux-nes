@@ -34,19 +34,34 @@ checks recovery directly through the built library's C entry points.
 
 ## Cheats
 
-The [raw syntax](../README.md#cheats) and zero-page timing follow
-[FCEUmm fb919fb](https://github.com/libretro/libretro-fceumm/tree/fb919fb6fa881aaa6279b765d480220579e5c606/src):
-`drivers/libretro/libretro.c` selects periodic writes below `$0100`, and
-`fceu.c` calls `FCEU_ApplyPeriodicCheats` from `cheat.c` after input and
-before the PPU loop (FCE Ultra, Xodnizel © 2002–2003, GPL-2.0-or-later).
-Here the same timing covers all internal RAM mirrors, **not** FCEUmm's
-read substitution above zero page. For groups we support its `+` and `;`
-separators but reject malformed entries atomically instead of skipping parts.
-The address, value and optional comparison use `FCEUI_DecodeGG` in `cheat.c`
-as the format reference. We build CPU views at 8 KiB bank boundaries so
-data reads, instruction fetches and operands agree. Physical ROM, mapper
-bus conflicts and MMC5 RAM remain unpatched. These views are derived from
-the current cheat list and mapping, never taken from the save state.
+The [code formats](../README.md#cheats) follow
+[FCEUmm fb919fb](https://github.com/libretro/libretro-fceumm/tree/fb919fb6fa881aaa6279b765d480220579e5c606/src)
+(`drivers/libretro/libretro.c` and `FCEUI_DecodeGG` in `cheat.c`; FCE Ultra,
+Xodnizel © 2002–2003, GPL-2.0-or-later). Intentional differences from that source:
+
+- We write all internal RAM freezes after input, before guest execution.
+  FCEUmm schedules zero-page writes there (`fceu.c`) but normally substitutes
+  reads above zero page. In the SDK `state:cheat-oracle` overwrite probe,
+  the guest stores zero at `$0211` before reading it: we return zero,
+  whereas FCEUmm returns the substituted `$40`.
+- FCEUmm carries the periodic-write mode of a zero-page code over to a
+  following Game Genie code. We classify each `+` or `;` part independently.
+- FCEUmm keeps the first substitution per address even if its comparison
+  fails. Here the last match against the original bank byte wins.
+- FCEUmm hooks reads by address, even when MMC5 maps RAM there. Game Genie
+  codes here affect only PRG ROM reads.
+- FCEUmm truncates input to 1,023 bytes and installs up to 256 substitutions.
+  We allow 1,024 enabled codes total and reject malformed or oversized groups
+  atomically rather than skipping or truncating parts.
+
+We build CPU views at 8 KiB bank boundaries so data reads, instruction
+fetches and operands agree. Physical ROM and mapper bus conflicts remain
+unpatched. Views come from the current list and mapping, not the save state.
+
+Like FCEUmm's `X6502_DMR` in `x6502.c`, DMC reads leave the sample byte on
+the CPU data bus. In the MMC5 probe the next instruction fetch is unmapped:
+both cores execute NOP for sample `$EA` and BRK for `$00`, including when
+Game Genie changes the sample from `$EA` to `$00`.
 
 [RetroArch 26292d0e9](https://github.com/libretro/RetroArch/blob/26292d0e9/cheat_manager.c)
 (Hans-Kristian Arntzen and Daniel De Matteis, GPL-3.0-or-later) clears

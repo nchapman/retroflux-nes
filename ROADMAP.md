@@ -24,6 +24,14 @@ OAM address and reads them back with rendering disabled. Compare with
 pinned FCEUmm before testing reads during rendering. Follow up with
 buffered PPUDATA reads. Keep all three acceptance suites intact.
 
+## Cheat compatibility
+
+- [x] Compare [grouped writes and Game Genie](docs/quality.md#cheats) with
+  FCEUmm `fb919fb` on generated cartridges. The zero-page group agrees;
+  read substitution, overlapping codes and mixed groups differ by design.
+- [x] Verify [DMC open bus](tests/cheats.rs) on MMC5 with and without a
+  Game Genie substitution. The sample now drives the CPU data latch.
+
 ## Open: raw cheat writes to cartridge memory
 
 - [ ] Qualify raw writes to `$6000–$7FFF` by mapper. The [cheat parser](src/cheats.rs)

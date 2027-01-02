@@ -118,10 +118,17 @@ fn export_preserves_live_memory_and_cheats_across_restores() {
         retro_cheat_set(u32::MAX, false, c"0000:20".as_ptr());
         retro_run();
         assert_eq!(*ram(), 0x22);
-        // Replace INC $00's operand at $80C7, then read the grouped freeze.
+        // Patch INC's operand at $80C7 from $00 to $11 and freeze $11.
         retro_cheat_set(7, true, c"0011:5A+POGAYA".as_ptr());
+        assert!(retro_unserialize(live.as_ptr().cast(), live.len()));
+        let count = *ram();
+        assert_eq!(*ram().add(0x11), 0xff);
         retro_run();
-        assert_eq!(*ram(), 0x22);
+        assert_eq!(*ram(), count);
+        assert_eq!(*ram().add(0x11), 0x5b);
+        retro_cheat_reset();
+        retro_run();
+        assert_eq!(*ram(), count.wrapping_add(1));
         assert_eq!(*ram().add(0x11), 0x5b);
         retro_cheat_set(7, true, c"0011:5A".as_ptr());
         retro_reset();

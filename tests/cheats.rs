@@ -131,16 +131,16 @@ fn genie_compares_the_original_byte_in_each_selected_uxrom_bank() {
     rom[fixed..fixed + program.len()].copy_from_slice(&program);
     rom[fixed + 0x3ffd] = 0xc0;
     let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
-    host.session_mut().set_cheat(1, true, "UZEAAEPO").unwrap(); // $19 -> $AB
+    host.session_mut().set_cheat(1, true, "XZEAAEPO").unwrap(); // $19 -> $AA
     host.run_frames(1).unwrap();
-    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xab, 0x27]);
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xaa, 0x27]);
     host.session_mut().set_cheat(2, true, "ILEAAAYZ").unwrap(); // $27 -> $35
     host.run_frames(1).unwrap();
-    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xab, 0x35]);
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xaa, 0x35]);
     // Earlier unconditional substitution must not defeat later comparisons.
     host.session_mut().set_cheat(0, true, "AAAAAA").unwrap();
     host.run_frames(1).unwrap();
-    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xab, 0x35]);
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xaa, 0x35]);
     host.session_mut().set_cheat(3, true, "ZGAAAA").unwrap();
     host.run_frames(1).unwrap();
     assert_eq!([byte(&host, 18), byte(&host, 19)], [0x42, 0x42]);

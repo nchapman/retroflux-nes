@@ -300,6 +300,7 @@ impl crate::snapshot::Pack for Cartridge {
             + self.mmc5.size()
             + self.ex_ram.size()
             + self.four_screen.size()
+            + usize::from(self.mapper == 118)
     }
 
     fn put(&self, w: &mut crate::snapshot::Writer) -> crate::snapshot::Result<()> {
@@ -319,7 +320,13 @@ impl crate::snapshot::Pack for Cartridge {
         self.mmc3.put(w)?;
         self.mmc5.put(w)?;
         self.ex_ram.put(w)?;
-        self.four_screen.put(w)
+        self.four_screen.put(w)?;
+        if self.mapper == 118 {
+            // TxSROM uses MMC3 registers, not the direct-bank record. Only
+            // the last observed PPU page survives independently of them.
+            self.banks.count.put(w)?;
+        }
+        Ok(())
     }
 
     fn get(&mut self, r: &mut crate::snapshot::Reader) -> crate::snapshot::Result<()> {
@@ -334,7 +341,7 @@ impl crate::snapshot::Pack for Cartridge {
         }
         if let Some(regs) = &mut self.cycle {
             regs.get(r)?;
-            if !regs.valid() {
+            if !regs.valid(self.mapper) {
                 return Err(SnapshotError::Value("board registers"));
             }
         }
@@ -346,6 +353,12 @@ impl crate::snapshot::Pack for Cartridge {
         self.mmc5.get(r)?;
         self.ex_ram.get(r)?;
         self.four_screen.get(r)?;
+        if self.mapper == 118 {
+            self.banks.count.get(r)?;
+            if self.banks.count >= 8 {
+                return Err(SnapshotError::Value("TxSROM fetch page"));
+            }
+        }
         if self.latch > u8::MAX as usize {
             return Err(SnapshotError::Value("bank latch"));
         }

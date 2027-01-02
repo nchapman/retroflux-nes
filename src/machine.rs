@@ -29,7 +29,6 @@ const FRAME_DOTS: u64 = 89_342;
 
 /// Snapshot header: the magic, a format version, the mode and the content identity.
 const SNAPSHOT_MAGIC: [u8; 6] = *b"RFXNES";
-const SNAPSHOT_VERSION: u16 = 1;
 const SNAPSHOT_MODE_NTSC: u8 = 1;
 const SNAPSHOT_MODE_NTSC_BANDLIMITED: u8 = 2;
 const SNAPSHOT_HEADER: usize = 17;
@@ -202,6 +201,15 @@ impl Machine {
         self.apu.bandlimited = true;
     }
 
+    fn snapshot_version(&self) -> u16 {
+        // TxSROM v1 omitted the last PPU page. It cannot be recovered from
+        // the MMC3 registers or inferred from the destination machine.
+        match self.cart.mapper() {
+            118 => 2,
+            _ => 1,
+        }
+    }
+
     fn snapshot_mode(&self) -> u8 {
         if self.apu.bandlimited {
             SNAPSHOT_MODE_NTSC_BANDLIMITED
@@ -217,7 +225,7 @@ impl Machine {
     pub fn encode(&self, bytes: &mut [u8]) -> Result<(), SnapshotError> {
         let mut w = Writer::new(bytes);
         w.bytes(&SNAPSHOT_MAGIC)?;
-        w.version(SNAPSHOT_VERSION)?;
+        w.version(self.snapshot_version())?;
         w.write(&self.snapshot_mode())?;
         w.write(&self.identity)?;
         self.put(&mut w)?;
@@ -247,7 +255,7 @@ impl Machine {
     /// does not decode.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
         let header = bytes.get(..SNAPSHOT_HEADER).ok_or(SnapshotError::Format)?;
-        if header[..6] != SNAPSHOT_MAGIC || header[6..8] != SNAPSHOT_VERSION.to_le_bytes() {
+        if header[..6] != SNAPSHOT_MAGIC || header[6..8] != self.snapshot_version().to_le_bytes() {
             return Err(SnapshotError::Format);
         }
         let identity = u64::from_le_bytes(
@@ -975,6 +983,71 @@ mod tests {
         parse(&v).unwrap()
     }
 
+    /// Write registers once from the fixed $E000 bank, then idle.
+    fn write_then_idle(image: &mut Rom, registers: &[(u16, u8)]) {
+        let mut program = Vec::new();
+        for &(addr, value) in registers {
+            program.extend([0xa9, value, 0x8d, addr as u8, (addr >> 8) as u8]);
+        }
+        program.extend([0x4c, program.len() as u8, 0xe0]);
+        image.prg[0x6000..0x6000 + program.len()].copy_from_slice(&program);
+        image.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0xe0]);
+    }
+
+    #[test]
+    fn txsrom_checkpoint_preserves_the_table_for_the_first_ppudata_write() {
+        let mut image = page_nametable_rom(118);
+        // CHR page 2 selects the second table; $2800 observes that page.
+        write_then_idle(
+            &mut image,
+            &[(0x8000, 1), (0x8001, 0x80), (0x2006, 0x28), (0x2006, 0)],
+        );
+        for bandlimited in [false, true] {
+            let mut fresh = Machine::new(&image).unwrap();
+            if bandlimited {
+                fresh.enable_bandlimited();
+            }
+            let mut source = fresh.clone();
+            for offset in 0..3 {
+                source.run_frame();
+                let checkpoint = source.snapshot();
+                let ts = source.frame_end_ts;
+                let mut used = source.clone();
+                used.bus().write(0x2006, 0x24, ts);
+                used.bus().write(0x2006, 0, ts);
+                // The write uses the current table *before* observing the next address.
+                source.bus().write(0x2007, 99, ts);
+                assert_eq!(source.ppu.vram[0x400 + offset], 99);
+                for mut target in [fresh.clone(), used] {
+                    target.restore(&checkpoint).unwrap();
+                    assert!(target.snapshot() == checkpoint);
+                    target.bus().write(0x2007, 99, ts);
+                    assert_eq!(target.ppu.vram[0x400 + offset], 99);
+                    assert!(target.snapshot() == source.snapshot());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn txsrom_checkpoint_rejects_missing_or_invalid_fetch_pages_atomically() {
+        let mut m = Machine::new(&page_nametable_rom(118)).unwrap();
+        m.cart.observe_ppu(0x1c00);
+        let clean = m.snapshot();
+        assert_eq!(&clean[6..8], &2u16.to_le_bytes());
+        // v2 adds the last observed page at the end of the cartridge record.
+        let page = SNAPSHOT_HEADER + m.cpu.size() + m.apu.size() + m.ppu.size() + m.cart.size() - 1;
+        assert_eq!(clean[page], 7);
+        let mut bad = clean.clone();
+        bad[page] = 8;
+        assert!(matches!(m.restore(&bad), Err(SnapshotError::Value(_))));
+        bad.remove(page);
+        assert!(m.restore(&bad).is_err());
+        bad[6] = 1;
+        assert_eq!(m.restore(&bad), Err(SnapshotError::Format));
+        assert!(m.snapshot() == clean);
+    }
+
     #[test]
     fn chr_page_nametables_switch_before_the_reached_tiles_are_drawn() {
         for (mapper, bank) in [(118, 0x82), (95, 0x22)] {
@@ -1298,6 +1371,45 @@ mod tests {
     }
 
     #[test]
+    fn sunsoft_checkpoint_resumes_a_maximum_period_tone_in_both_mixers() {
+        let mut image = cnrom_rom();
+        image.mapper = 69;
+        write_then_idle(
+            &mut image,
+            &[
+                (0xc000, 0),
+                (0xe000, 255),
+                (0xc000, 1),
+                (0xe000, 15),
+                (0xc000, 8),
+                (0xe000, 15),
+            ],
+        );
+        for bandlimited in [false, true] {
+            let mut fresh = Machine::new(&image).unwrap();
+            if bandlimited {
+                fresh.enable_bandlimited();
+            }
+            let mut source = fresh.clone();
+            source.run_frame();
+            for _ in 0..4 {
+                let checkpoint = source.snapshot();
+                source.run_frame();
+                for mut target in [fresh.clone(), source.clone()] {
+                    target.restore(&checkpoint).unwrap();
+                    assert!(target.snapshot() == checkpoint);
+                    target.run_frame();
+                    assert_eq!(
+                        StereoSample::as_pairs(target.samples()),
+                        StereoSample::as_pairs(source.samples())
+                    );
+                    assert!(target.snapshot() == source.snapshot());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn expansion_sound_resumes_at_the_same_phase_in_both_mixers() {
         for (mapper, registers) in [
             (
@@ -1342,13 +1454,7 @@ mod tests {
         ] {
             let mut image = cnrom_rom();
             image.mapper = mapper;
-            let mut program = Vec::new();
-            for &(addr, value) in registers {
-                program.extend([0xa9, value, 0x8d, addr as u8, (addr >> 8) as u8]);
-            }
-            program.extend([0x4c, program.len() as u8, 0xe0]);
-            image.prg[0x6000..0x6000 + program.len()].copy_from_slice(&program);
-            image.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0xe0]);
+            write_then_idle(&mut image, registers);
             for bandlimited in [false, true] {
                 let mut m = Machine::new(&image).unwrap();
                 if bandlimited {

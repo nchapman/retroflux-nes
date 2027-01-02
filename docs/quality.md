@@ -9,12 +9,23 @@ increments zero-page RAM with rendering both enabled and disabled. The
 `nrom/cpu-indexed` probe keeps rendering off and branches through a page
 of indexed read-modify-writes, storing transformed bytes in a second page.
 
-The `retroflux-state` cursors encode v1 directly into the SDK buffer. Keep
+The `retroflux-state` cursors encode directly into the SDK buffer. Keep v1
 field order, 64-bit little-endian indices and MMC5 open-slot padding stable.
 `machine::tests::v1_snapshot_wire_bytes` checks full images against the old
 encoder. `tests/persistence.rs` checks native/export checkpoint bytes and
 live host saves independently, alongside the configured and default probes.
 `mise run check` also runs the diagnostic and benchmark example tests.
+
+Only mapper 118 (TxSROM) uses machine format v2. It appends one byte to the
+cartridge record: the last observed 1 KiB PPU page (0–7). Restore checks it
+before rebuilding the nametable mapping from the MMC3 registers. Reject v1
+for this mapper rather than guessing which page the next `$2007` write uses.
+
+Expansion phases remain signed 64-bit fields. Check the range by chip and
+voice: N163 wraps in signed 32 bits; Sunsoft 5B can count down from 2³³,
+VRC6 pulses from 2²⁹ and its saw from 2³⁰. Unused phases must be zero.
+The generated TxSROM and 5B probes in `src/machine.rs` compare continuation
+from fresh and previously used machines in both mixers across frame boundaries.
 
 A rejected snapshot leaves the native session and libretro export playable
 with live battery data intact. The generic `LibretroSession` loader still
@@ -23,7 +34,7 @@ checks recovery directly through the built library's C entry points.
 
 ## Rollback checkpoints
 
-Native `Rollback` bytes are the fixed-width little-endian v1 machine record
+Native `Rollback` bytes are the fixed-width little-endian machine record
 followed by the SDK's live battery window, not the libretro wrapper. Mapper
 registers and writable memory travel with the machine; bank pages and drawing
 caches are rebuilt or invalidated. Both mixers use integer arithmetic and

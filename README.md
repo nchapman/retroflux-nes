@@ -42,10 +42,15 @@ changing settings. RetroArch 1.22.2 rewind uses `Normal`, so it leaves newer
 saves in place. The `.info` stays at `basic` pending frontend testing; this
 is not a rollback netplay or runahead qualification.
 
-The native machine format is unchanged. Libretro now wraps states in an SDK
-header and reserves space for storage even for ordinary saves. The export
-still accepts compatible raw machine states as ordinary saves. Older exports
-won't read the new wrapped states.
+**Mapper 118 (TxSROM) requires new save states.** Older states omitted the
+last PPU page that selects the nametable, so the core rejects them. Transfer
+progress with an in-game save where available. Other mappers keep the v1
+machine format, including mapper 69 (Sunsoft 5B), whose long-period tones
+now restore correctly in both mixers.
+
+Libretro now wraps states in an SDK header and reserves space for storage
+even for ordinary saves. The export still accepts compatible raw machine
+states as ordinary saves. Older exports won't read the new wrapped states.
 
 Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
 Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM

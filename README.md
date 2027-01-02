@@ -37,7 +37,7 @@ Temporary checkpoints (`SameInstance`, `SameBinary` or `Rollback`) restore
 live save RAM too. The SDK core declares `StateSupport::Deterministic` for
 [corrected input replay](docs/quality.md#rollback-checkpoints) between
 compatible peers. Match the context, cartridge, core revision, options,
-custom palette data and active AV mode. Start a new checkpoint history after
+custom palette data, enabled cheats and active AV mode. Start a new checkpoint history after
 changing settings. RetroArch 1.22.2 rewind uses `Normal`, so it leaves newer
 saves in place. The `.info` stays at `basic` pending frontend testing; this
 is not a rollback netplay or runahead qualification.
@@ -72,6 +72,24 @@ console's physical nametable RAM (CIRAM), **not** a flat PPU bus. The
 [static map](docs/quality.md#live-ram-and-address-maps) omits switched pages
 and cartridge windows. Battery saves still use the separate save RAM ID.
 The core makes no achievement support declaration.
+
+## Cheats
+
+Use RetroArch's **Emulator** cheat handler or the native session's
+`set_cheat(index, true, "0011:5A")`. Each entry takes exactly one raw
+`AAAA:VV` code: four hexadecimal address digits and two value digits,
+case-insensitive, without spaces or prefixes. Only internal CPU RAM and its
+mirrors (`$0000–$1FFF`) work. Game Genie, Pro Action Replay, compare codes,
+combined codes, I/O and cartridge memory aren't supported.
+
+`0011:5A` writes `$5A` to `$11` before CPU execution each frame. The game
+can overwrite it during the frame. The highest enabled index wins when
+addresses alias. A rejected replacement leaves the old entry active.
+Use `set_cheat(index, false, code)` with a valid code to remove one entry,
+or `clear_cheats()` to remove all. Neither undoes earlier writes.
+
+The list survives reset and state loads, including rollback. States contain
+RAM, not the list. Unloading clears it. See [compatibility and tests](docs/quality.md#ram-freezes).
 
 ## Build and test
 

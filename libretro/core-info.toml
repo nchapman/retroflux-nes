@@ -10,3 +10,5 @@ authors = ["Retroflux contributors"]
 license = "GPL-2.0-only"
 supports_no_game = false
 savestate = true
+# Lab d8d51d9 has no cheats field. The export supports raw internal RAM
+# freezes only (README.md#cheats), not Game Genie or cartridge patches.

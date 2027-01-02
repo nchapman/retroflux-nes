@@ -24,7 +24,7 @@ extern "C" fn audio(_: *const i16, frames: usize) -> usize {
 }
 
 #[test]
-fn rejected_snapshot_keeps_the_export_playable() {
+fn export_preserves_live_memory_and_cheats_across_restores() {
     let rom = counter::counter_rom();
     let game = sys::retro_game_info {
         path: ptr::null(),
@@ -35,7 +35,7 @@ fn rejected_snapshot_keeps_the_export_playable() {
     // SAFETY: This test alone owns the workspace-built library on this thread.
     // Signatures follow the pinned libretro ABI. The callbacks and game bytes
     // outlive all calls; state buffers are disjoint from the core. Access the
-    // checked save window only between calls, before unload.
+    // checked RAM windows only between calls, before unload.
     unsafe {
         let library = libloading::Library::new(export::build_export()).unwrap();
         macro_rules! bind {
@@ -54,6 +54,9 @@ fn rejected_snapshot_keeps_the_export_playable() {
             retro_init();
             retro_load_game(*const sys::retro_game_info) -> bool;
             retro_run();
+            retro_reset();
+            retro_cheat_set(u32, bool, *const std::ffi::c_char);
+            retro_cheat_reset();
             retro_serialize_size() -> usize;
             retro_serialize(*mut c_void, usize) -> bool;
             retro_unserialize(*const c_void, usize) -> bool;
@@ -97,6 +100,37 @@ fn rejected_snapshot_keeps_the_export_playable() {
             "the running cartridge increments live battery RAM"
         );
         assert!(capture() != live);
+
+        // The cartridge increments $00 each frame. A freeze writes before INC.
+        let ram = || {
+            assert_eq!(retro_get_memory_size(sys::RETRO_MEMORY_SYSTEM_RAM), 2048);
+            let data = retro_get_memory_data(sys::RETRO_MEMORY_SYSTEM_RAM).cast::<u8>();
+            assert!(!data.is_null());
+            data
+        };
+        retro_cheat_set(u32::MAX, true, c"0000:20".as_ptr());
+        retro_cheat_set(7, true, c"0011:5A".as_ptr());
+        retro_cheat_set(7, true, c"0011:00+bad".as_ptr());
+        assert!(retro_unserialize(live.as_ptr().cast(), live.len()));
+        retro_run();
+        assert_eq!(*ram(), 0x21);
+        assert_eq!(*ram().add(0x11), 0x5a);
+        retro_cheat_set(u32::MAX, false, c"0000:20".as_ptr());
+        retro_run();
+        assert_eq!(*ram(), 0x22);
+        retro_reset();
+        *ram().add(0x11) = 0;
+        retro_run();
+        assert_eq!(*ram().add(0x11), 0x5a);
+        retro_cheat_reset();
+        *ram().add(0x11) = 0;
+        retro_run();
+        assert_eq!(*ram().add(0x11), 0);
+        retro_cheat_set(7, true, c"0011:5A".as_ptr());
+        retro_unload_game();
+        assert!(retro_load_game(&game));
+        retro_run();
+        assert_eq!(*ram().add(0x11), 0xff);
         retro_unload_game();
         retro_deinit();
     }

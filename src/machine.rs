@@ -225,6 +225,10 @@ impl Machine {
         self.ram.live().cells().get(index).map(std::cell::Cell::get)
     }
 
+    pub(crate) fn write_ram(&mut self, offset: usize, value: u8) {
+        self.ram.store(offset, value);
+    }
+
     /// Cartridge save storage, including serial EEPROM where present.
     pub fn save_ram(&self) -> &[u8] {
         self.cart.save_ram()

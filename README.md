@@ -33,11 +33,14 @@ The frontend manages battery-backed and EEPROM saves separately from save
 states. Loading an ordinary state won't roll back the live battery data. Back up
 in-game saves separately and restore states with the same cartridge and mixer.
 
-Hosts that explicitly request `SameInstance` or `SameBinary` temporary
-checkpoints also restore the live save RAM. Use the same context, cartridge,
-binary, settings and active AV mode. RetroArch 1.22.2 rewind uses `Normal`,
-so it leaves newer saves in place. The `.info` stays at `basic` pending
-frontend testing; this is not a rollback netplay or runahead qualification.
+Temporary checkpoints (`SameInstance`, `SameBinary` or `Rollback`) restore
+live save RAM too. The SDK core declares `StateSupport::Deterministic` for
+[corrected input replay](docs/quality.md#rollback-checkpoints) between
+compatible peers. Match the context, cartridge, core revision, options,
+custom palette data and active AV mode. Start a new checkpoint history after
+changing settings. RetroArch 1.22.2 rewind uses `Normal`, so it leaves newer
+saves in place. The `.info` stays at `basic` pending frontend testing; this
+is not a rollback netplay or runahead qualification.
 
 The native machine format is unchanged. Libretro now wraps states in an SDK
 header and reserves space for storage even for ordinary saves. The export

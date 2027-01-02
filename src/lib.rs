@@ -107,7 +107,7 @@ impl Emulator for Core {
         supports_no_content: false,
     };
 
-    const STATE_SUPPORT: StateSupport = StateSupport::Serialized;
+    const STATE_SUPPORT: StateSupport = StateSupport::Deterministic;
     // Machine::restore decodes into an owned clone. Even non-serialized
     // adapter state (including options_pending) changes only on success.
     const ATOMIC_RESTORE: bool = true;

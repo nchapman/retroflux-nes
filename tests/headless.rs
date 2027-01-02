@@ -205,6 +205,10 @@ fn core_writes_only_complete_snapshots() {
 
 #[test]
 fn mmc5_open_slots_keep_the_sdk_state_size_and_round_trip() {
+    use retroflux_compare::parity::buttons;
+    use retroflux_sdk::Button;
+    use retroflux_test_host::conformance::{Checks, Frame};
+
     let mut rom = tiny_rom();
     rom[6] = 0x50;
     rom[7] = 8;
@@ -229,6 +233,11 @@ fn mmc5_open_slots_keep_the_sdk_state_size_and_round_trip() {
         let mut bad = open;
         *bad.last_mut().unwrap() = 1;
         assert!(host.restore_state(&bad).is_err());
+
+        // Rollback compares differently prefilled buffers, including slot padding.
+        Checks::<Core>::new(Content::Bytes(&rom), &[Frame::default(); 4])
+            .rollback(1, &[buttons(&[(0, Button::A)])])
+            .unwrap();
     }
 }
 

@@ -21,6 +21,32 @@ with live battery data intact. The generic `LibretroSession` loader still
 stops on rejection, so [the restore probe](../tools/export-host/tests/restore.rs)
 checks recovery directly through the built library's C entry points.
 
+## Rollback checkpoints
+
+Native `Rollback` bytes are the fixed-width little-endian v1 machine record
+followed by the SDK's live battery window, not the libretro wrapper. Mapper
+registers and writable memory travel with the machine; bank pages and drawing
+caches are rebuilt or invalidated. Both mixers use integer arithmetic and
+save their filter history. Floating-point frame rate and aspect ratio are AV
+metadata, not guest clocks. Restoring does not roll back host options or
+renegotiate video. Match settings and initial storage across peers; a custom
+palette requires identical file contents, not just the same option name.
+
+`cargo test --locked --test rollback` pins full native BLAKE3 digests after
+8 Right inputs on the original counter. For each mixer, `Checks::rollback`
+and `rollback_from` replace three retained A predictions with corrected
+inputs in Replay, then resume ordinary steps. They compare output, system
+RAM, battery and checkpoint bytes against uninterrupted peers at every
+matching boundary. A separate test checks that A changes RAM and battery on
+steps 61–63 of the neutral conformance route. `tests/headless.rs` also
+checks MMC5 open-slot padding and ordinary versus temporary save behavior.
+The counter test pins the full 125,467-byte rollback image by digest at 60
+neutral steps (default settings). In the pilot this checkpoint was exchanged
+both ways between macOS ARM64 and wasm32. After three incorrect predictions,
+corrected replay and continuation matched uninterrupted execution through
+step 72 in state bytes, system RAM, battery, pixels and audio. This covers the
+counter, not every mapper, a big-endian host or frontend network behavior.
+
 ## Audio qualification
 
 - **Hardware fidelity.** Keep the reference mix for compatibility checks. Do not treat either the reference or the band-limited output as a measurement of a particular console or RF path. Independent hardware captures are still needed.

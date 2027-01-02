@@ -1,7 +1,8 @@
 # Retroflux NES releases
 
-[Download v0.3.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.3.0).
-Choose the ZIP for Windows x86-64, Linux x86-64, Linux ARM 32-bit
+[Download v0.4.0](https://github.com/nchapman/retroflux-nes/releases/tag/v0.4.0).
+Choose the ZIP for Windows x86-64, Linux x86-64, Linux ARM64
+(`linux-arm64` for AArch64 with glibc 2.28+), Linux ARM 32-bit
 (`linux-armv7` for hard-float hosts such as the Miyoo Mini), macOS ARM64
 or Android ARM64. Verify its SHA-256 against `SHA256SUMS` before extracting. Keep
 the license and notices with the library. In RetroArch, put the library
@@ -10,7 +11,7 @@ The Android library requires an arm64-v8a host (API 24+); it isn't an APK.
 The release workflow checks Android and Linux ARMv7 builds statically only.
 
 For complete corresponding source including locked dependencies, download
-`retroflux-nes-0.3.0-source-vendored.tar.gz` and follow `REBUILD.txt`.
+`retroflux-nes-0.4.0-source-vendored.tar.gz` and follow `REBUILD.txt`.
 The [release workflow](.github/workflows/release.yml) builds from that archive.
 GitHub's automatic source links don't include dependencies.
 
@@ -74,7 +75,8 @@ and `verify:full` in order. It does not publish or run the separate
   Use the [replay commands](suites/gameplay/README.md#replay-offline) to isolate a case.
 - The manual [export preflight](.github/workflows/export-builds.yml) checks
   architecture and symbols only: Windows x86-64, Linux x86-64, macOS ARM64
-  and Android arm64-v8a. It skips Linux ARMv7 and does not upload or publish.
+  and Android arm64-v8a. It skips both Linux ARM targets and does not
+  upload or publish.
   Test the same packaged binary in Retroflux and RetroArch on each desktop,
   plus RetroArch on Android.
   Verify controls, audio, geometry, reset, saves and state reload.

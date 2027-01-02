@@ -9,6 +9,9 @@ exceptions = [
     { crate = "retroflux-nes", allow = ["GPL-2.0-only"] },
     { crate = "retroflux-nes-libretro", allow = ["GPL-2.0-only"] },
     { crate = "retroflux-nes-export-host", allow = ["GPL-2.0-only"] },
+    # Archive decoders used by the diagnostic host, not the shipped export.
+    { crate = "libbz2-rs-sys@0.2.8", allow = ["bzip2-1.0.6"] },
+    { crate = "ppmd-rust@1.6.0", allow = ["MIT-0"] },
     { crate = "triple_buffer", allow = ["MPL-2.0"] },
 ]
 

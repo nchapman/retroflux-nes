@@ -74,7 +74,7 @@ informed behavior only; no reference code is included.
 bank comparisons, bus conflicts, MMC5 and mirrored opcode fetches. The [cdylib probe](../tools/export-host/tests/restore.rs) calls
 `retro_cheat_set` and `retro_cheat_reset` directly and checks reset, restore
 and reload. Both use the generated counter's `INC $00` to distinguish a
-CPU-visible write from a post-frame edit. Lab `d8d51d9` has no `cheats`
+CPU-visible write from a post-frame edit. Lab `065d645` has no `cheats`
 field in its strict core-info schema; the generated `.info` makes no claim.
 
 ## Live RAM and address maps

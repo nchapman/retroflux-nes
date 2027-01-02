@@ -10,5 +10,5 @@ authors = ["Retroflux contributors"]
 license = "GPL-2.0-only"
 supports_no_game = false
 savestate = true
-# Lab d8d51d9 has no cheats field. See README.md#cheats for the export's
+# Lab 065d645 has no cheats field. See README.md#cheats for the export's
 # internal RAM freezes and Game Genie substitutions.

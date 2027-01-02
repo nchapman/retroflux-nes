@@ -356,3 +356,71 @@ fn host_save_takes_precedence_over_overlapping_trainer_bytes() {
     assert_eq!(&host.session().system_ram()[..4], &[0xaa; 4]);
     assert_eq!(host.session().battery()[0x1000].get(), 0xab);
 }
+
+#[path = "support/counter.rs"]
+mod counter;
+
+#[test]
+fn temporary_checkpoints_resume_the_machine_and_its_live_battery() {
+    use retroflux_sdk::{
+        Button,
+        StateContext::{Normal, SameBinary, SameInstance},
+    };
+
+    let rom = counter::counter_rom();
+    let load = || TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+
+    for context in [Normal, SameInstance, SameBinary] {
+        let mut clean = load();
+        let mut trial = load();
+        // Keep the pulse audible at capture, then speculate with neutral input.
+        for host in [&mut clean, &mut trial] {
+            for _ in 0..8 {
+                host.input.push([((0, Button::Right.control()), 1)].into());
+            }
+            host.run_frames(8).unwrap();
+        }
+        let machine = clean.capture_state().unwrap();
+        let battery = clean.save_ram().unwrap();
+        assert_eq!(&battery[..2], &[4, 0x80]); // Counter after warm-up and pad.
+        let mut checkpoint = vec![0; trial.session().state_bytes_for(context)];
+        trial
+            .session()
+            .serialize_for(context, &mut checkpoint)
+            .unwrap();
+        if context == SameBinary {
+            trial = load();
+        }
+        trial.run_frames(6).unwrap();
+        let newer = trial.save_ram().unwrap();
+        let count = if context == SameBinary { 2 } else { 10 };
+        assert_eq!(&newer[..2], &[count, 0]);
+        trial
+            .session_mut()
+            .unserialize_for(context, &checkpoint)
+            .unwrap();
+        assert!(trial.capture_state().unwrap() == machine);
+        if context == Normal {
+            assert_eq!(trial.save_ram().unwrap(), newer);
+            continue;
+        }
+        assert_eq!(trial.save_ram().unwrap(), battery);
+
+        for _ in 0..3 {
+            let start = trial.audio.samples().len();
+            let expected = clean.audio.samples().len();
+            for host in [&mut trial, &mut clean] {
+                host.input.push([((0, Button::Left.control()), 1)].into());
+                host.run_frames(1).unwrap();
+            }
+            assert_eq!(trial.session().av_info(), clean.session().av_info());
+            assert_eq!(trial.video.last_frame(), clean.video.last_frame());
+            assert_eq!(
+                trial.audio.samples()[start..],
+                clean.audio.samples()[expected..]
+            );
+            assert_eq!(trial.save_ram().unwrap(), clean.save_ram().unwrap());
+            assert!(trial.capture_state().unwrap() == clean.capture_state().unwrap());
+        }
+    }
+}

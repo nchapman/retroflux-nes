@@ -78,15 +78,14 @@ fn export_matches_native_through_input_reset_snapshots_and_battery() {
         "battery survives reset"
     );
 
-    // Snapshots are the same bytes on both sides and rewind them alike.
+    // The export wraps the same machine bytes and restores them alike.
     let checkpoint = p.native.capture_state().unwrap();
-    assert_eq!(
-        p.session.capture_state(&mut p.exported.host()).unwrap(),
-        checkpoint
-    );
+    let framed = p.session.capture_state(&mut p.exported.host()).unwrap();
+    let payload = support::normal_machine(&framed, p.native.session().battery().len());
+    assert!(framed[payload] == checkpoint);
     p.frames(130, 10);
     p.session
-        .restore_state(&mut p.exported.host(), &checkpoint)
+        .restore_state(&mut p.exported.host(), &framed)
         .unwrap();
     p.native.restore_state(&checkpoint).unwrap();
     assert_eq!(p.counter(), after_reset.wrapping_add(10), "state rewinds");
@@ -143,7 +142,8 @@ fn check_atomic_rejection(p: &mut Parity, checkpoint: Vec<u8>) {
             p.session.restore_state(&mut p.exported.host(), damaged),
             Err(CoreError::SaveState("retro_unserialize failed"))
         ));
-        assert!(p.session.capture_state(&mut p.exported.host()).unwrap() == live);
+        let framed = p.session.capture_state(&mut p.exported.host()).unwrap();
+        assert!(framed[support::normal_machine(&framed, battery.len())] == live);
         let mut actual = vec![0; battery.len()];
         p.session
             .read_save_ram(&mut p.exported.host(), &mut actual)

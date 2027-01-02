@@ -50,10 +50,9 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
     }
     p.check_display(240, 256.0 / 240.0, true);
     let checkpoint = p.native.capture_state().unwrap();
-    assert_eq!(
-        p.session.capture_state(&mut p.exported.host()).unwrap(),
-        checkpoint
-    );
+    let framed = p.session.capture_state(&mut p.exported.host()).unwrap();
+    let payload = support::normal_machine(&framed, p.native.session().battery().len());
+    assert!(framed[payload] == checkpoint);
 
     for (key, value) in [
         ("retroflux_nes_palette", "reference"),
@@ -74,7 +73,7 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
     // The snapshot predates every live change, but host choices are not state.
     p.native.restore_state(&checkpoint).unwrap();
     p.session
-        .restore_state(&mut p.exported.host(), &checkpoint)
+        .restore_state(&mut p.exported.host(), &framed)
         .unwrap();
     p.frame([0xf1, 0]);
     p.check_display(224, 4.0 / 3.0, false);

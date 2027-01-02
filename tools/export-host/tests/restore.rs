@@ -77,7 +77,8 @@ fn rejected_snapshot_keeps_the_export_playable() {
         };
         let mut bad = capture();
         // NROM v1 ends in frame_done: reject after decoding RAM from power-on.
-        *bad.last_mut().unwrap() = 2;
+        let machine = export::normal_machine(&bad, 8192);
+        *bad[machine].last_mut().unwrap() = 2;
         for _ in 0..6 {
             retro_run();
         }

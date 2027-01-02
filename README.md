@@ -30,8 +30,19 @@ karaoke microphone input. The competition timer uses the default DIP setting.
 ## Saves
 
 The frontend manages battery-backed and EEPROM saves separately from save
-states. Loading a state won't roll back the live battery data. Back up
+states. Loading an ordinary state won't roll back the live battery data. Back up
 in-game saves separately and restore states with the same cartridge and mixer.
+
+Hosts that explicitly request `SameInstance` or `SameBinary` temporary
+checkpoints also restore the live save RAM. Use the same context, cartridge,
+binary, settings and active AV mode. RetroArch 1.22.2 rewind uses `Normal`,
+so it leaves newer saves in place. The `.info` stays at `basic` pending
+frontend testing; this is not a rollback netplay or runahead qualification.
+
+The native machine format is unchanged. Libretro now wraps states in an SDK
+header and reserves space for storage even for ordinary saves. The export
+still accepts compatible raw machine states as ordinary saves. Older exports
+won't read the new wrapped states.
 
 Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
 Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM

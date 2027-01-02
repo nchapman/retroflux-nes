@@ -33,7 +33,7 @@ use machine::Machine;
 use options::{Display, Settings};
 use retroflux_sdk::{
     AvInfo, CoreError, CoreInfo, CoreOption, Emulator, FrameContext, InputDescriptor, LoadConfig,
-    LoadContent, PixelFormat, Region, Step, Video,
+    LoadContent, PixelFormat, Region, StateSupport, Step, Video,
 };
 
 /// The NES core: one deterministic machine behind the SDK.
@@ -59,7 +59,7 @@ impl Core {
         let pads = [0, 1].map(|port| self.settings.pad(frame.joypad(port)));
         // The host owns the battery: its bytes go in before the frame and come
         // back out after it, so a save restored between frames takes effect at
-        // once and a snapshot restore never rolls them back.
+        // once. Only temporary checkpoints restore the SDK battery too.
         frame.copy_save_ram_into(self.machine.save_ram_mut())?;
         self.machine.set_input(pads);
         run(&mut self.machine);
@@ -107,6 +107,7 @@ impl Emulator for Core {
         supports_no_content: false,
     };
 
+    const STATE_SUPPORT: StateSupport = StateSupport::Serialized;
     // Machine::restore decodes into an owned clone. Even non-serialized
     // adapter state (including options_pending) changes only on success.
     const ATOMIC_RESTORE: bool = true;

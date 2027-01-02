@@ -1,4 +1,6 @@
 //! Separate process: the trusted libretro loader permits one load per process.
+#[path = "support/checkpoint.rs"]
+mod checkpoint;
 #[path = "support/counter.rs"]
 mod counter;
 #[path = "support/export.rs"]
@@ -31,12 +33,12 @@ fn live_battery_survives_cross_restore_reset_and_continued_execution() {
     for _ in 0..8 {
         pair.step(input).unwrap();
     }
-    let checkpoint = pair.checkpoint().unwrap();
+    let checkpoint = checkpoint::capture(&mut pair);
     let save: Vec<u8> = (0..8192).map(|i| (i * 71 + 249) as u8).collect();
     pair.restore_battery(&save).unwrap();
     pair.restore(&checkpoint).unwrap();
     assert_eq!(pair.battery().unwrap(), save);
-    assert_eq!(pair.checkpoint().unwrap(), checkpoint);
+    assert_eq!(checkpoint::capture(&mut pair), checkpoint);
     let mut expected = save;
     for step in 1..=12 {
         pair.step(input).unwrap();
@@ -50,7 +52,7 @@ fn live_battery_survives_cross_restore_reset_and_continued_execution() {
             .unwrap();
         // Internal RAM starts at $ff; the first four increments leave $03.
         assert_eq!(&ram[..2], &[3 + step, 1]);
-        pair.checkpoint().unwrap();
+        checkpoint::capture(&mut pair);
     }
     pair.reset(LibretroSession::reset).unwrap();
     assert_eq!(pair.battery().unwrap(), expected);
@@ -59,6 +61,6 @@ fn live_battery_survives_cross_restore_reset_and_continued_execution() {
     }
     expected[0] = expected[0].wrapping_add(1);
     assert_eq!(pair.battery().unwrap(), expected);
-    pair.checkpoint().unwrap();
+    checkpoint::capture(&mut pair);
     pair.close(LibretroSession::close).unwrap();
 }

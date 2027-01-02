@@ -247,7 +247,11 @@ pub struct Cartridge {
     chr_base: [usize; 8],
     sprite_base: [usize; 8],
     nt_base: [usize; 4],
+    // The mapper can only select bytes in the original image, never the
+    // optional four Game Genie views appended for the CPU read paths.
     prg: Vec<u8>,
+    prg_rom_len: usize,
+    patches: Option<Box<crate::cheats::Patches>>,
     chr: Vec<u8>,
     prg_ram: Vec<u8>,
     /// Start and length of the battery-backed window of `prg_ram`.
@@ -367,7 +371,7 @@ impl crate::snapshot::Pack for Cartridge {
         }
         if !self
             .mmc5
-            .valid_layout(self.prg.len(), self.prg_ram.len() >> 13)
+            .valid_layout(self.prg_rom_len, self.prg_ram.len() >> 13)
         {
             return Err(SnapshotError::Value("slot"));
         }
@@ -432,21 +436,21 @@ impl Cartridge {
         let prg_ram = work_storage_size(rom)?;
         let chr = pattern_storage(rom)?;
         let (save_offset, save_len) = save_window(rom, prg_ram);
+        // fb919fb ines.c rounds the iNES PRG allocation up, in one
+        // mapping (no separate UNIF game chip). 68.c fixes bank 7.
+        let mut prg = rom.prg.clone();
+        if sunsoft_extra {
+            prg.resize(256 * 1024, 255);
+        }
         let mut cart = Self {
             rows: crate::ppu::Rows::new(),
             prg_base: [0; 4],
+            prg_rom_len: prg.len(),
+            patches: None,
             chr_base: [0; 8],
             sprite_base: [0; 8],
             nt_base: [0; 4],
-            // fb919fb ines.c rounds the iNES PRG allocation up, in one
-            // mapping (no separate UNIF game chip). 68.c fixes bank 7.
-            prg: if sunsoft_extra {
-                let mut p = rom.prg.clone();
-                p.resize(256 * 1024, 255);
-                p
-            } else {
-                rom.prg.clone()
-            },
+            prg,
             chr,
             prg_ram: vec![0u8; prg_ram],
             save_offset,
@@ -739,7 +743,7 @@ impl Cartridge {
         }
         if self.mapper == 69 && self.window() & 192 != 192 {
             let page = usize::from(self.window() & 63) * 8192;
-            return self.prg[(page | usize::from(addr & 8191)) & (self.prg.len() - 1)];
+            return self.prg[(page | usize::from(addr & 8191)) & (self.prg_rom_len - 1)];
         }
         if self.vrc2_pins() {
             return self.latch as u8;
@@ -905,6 +909,19 @@ impl Cartridge {
         self.bg_pages(ctrl & 0x20 != 0).as_chunks::<4>().0[usize::from(ctrl & 0x10 != 0)]
     }
 
+    pub(crate) fn set_patches(&mut self, patches: Option<Box<crate::cheats::Patches>>) {
+        if self.patches.is_none() && patches.is_none() {
+            return;
+        }
+        if patches.is_some() {
+            self.prg.resize(self.prg_rom_len + 0x8000, 0);
+        } else {
+            self.prg.truncate(self.prg_rom_len);
+        }
+        self.patches = patches;
+        self.sync_banks();
+    }
+
     fn sync_banks(&mut self) {
         let len = self.chr_image().len();
         if self.mapper == 118 {
@@ -928,6 +945,9 @@ impl Cartridge {
             self.prg_base = std::array::from_fn(|i| self.prg_offset(0x8000 + (i as u16) * 0x2000));
             self.nt_base =
                 std::array::from_fn(|i| self.nametable_offset(i as u16 * 0x400, 2048) & 0x400);
+        }
+        if let Some(patches) = &mut self.patches {
+            patches.map(&mut self.prg, self.prg_rom_len, &mut self.prg_base);
         }
         self.chr_base = std::array::from_fn(|i| {
             let addr = i as u16 * 0x400;
@@ -964,49 +984,49 @@ impl Cartridge {
         if self.mapper == 105 {
             let pins = usize::from(self.mmc1.competition_pins()[1]);
             let bank = if pins & 8 != 0 {
-                8 | (self.mmc1.prg_bank(addr, self.prg.len()) & 7)
+                8 | (self.mmc1.prg_bank(addr, self.prg_rom_len) & 7)
             } else {
                 (pins & 6) | usize::from(addr >= 0xc000)
             };
-            return (bank * 16384 + half) & (self.prg.len() - 1);
+            return (bank * 16384 + half) & (self.prg_rom_len - 1);
         }
         if let Some(r) = &self.cycle {
-            let page =
-                r.prg_page(self.mapper, usize::from(addr >> 13 & 3)) & (self.prg.len() / 8192 - 1);
+            let page = r.prg_page(self.mapper, usize::from(addr >> 13 & 3))
+                & (self.prg_rom_len / 8192 - 1);
             return page * 8192 + usize::from(addr & 8191);
         }
         (match self.mapper {
-            1 | 155 => self.mmc1.prg_bank(addr, self.prg.len()) * 0x4000 + half,
+            1 | 155 => self.mmc1.prg_bank(addr, self.prg_rom_len) * 0x4000 + half,
             4 | 76 | 118 | 119 => {
-                self.mmc3.prg_bank(addr, self.prg.len()) * 0x2000 + (addr & 0x1fff) as usize
+                self.mmc3.prg_bank(addr, self.prg_rom_len) * 0x2000 + (addr & 0x1fff) as usize
             }
             2 if addr < 0xc000 => self.latch.wrapping_mul(0x4000) + half,
             70 | 93 if addr < 0xc000 => (self.latch >> 4) * 0x4000 + half,
             78 if addr < 0xc000 => (self.latch & 7) * 0x4000 + half,
             89 | 152 if addr < 0xc000 => (self.latch >> 4 & 7) * 0x4000 + half,
-            2 | 70 | 78 | 89 | 93 | 152 => self.prg.len() - 0x4000 + half,
+            2 | 70 | 78 | 89 | 93 | 152 => self.prg_rom_len - 0x4000 + half,
             // FCEUmm fb919fb boards/karaoke.c (Xodnizel, GPL-2.0-or-later).
             188 => {
                 let bank = if addr >= 0xc000 {
                     7
                 } else if self.latch == 0 {
-                    7 + self.prg.len() / 0x40000
+                    7 + self.prg_rom_len / 0x40000
                 } else {
                     (self.latch & 7) | ((!self.latch & 16) >> 1)
                 };
                 bank * 0x4000 + half
             }
-            185 if addr >= 0xc000 => self.prg.len() - 0x4000 + half,
+            185 if addr >= 0xc000 => self.prg_rom_len - 0x4000 + half,
             77 => (self.latch & 7) * 32768 + usize::from(addr & 32767),
             180 if addr >= 0xc000 => self.latch * 0x4000 + half,
             66 | 140 => (self.latch >> 4) * 0x8000 + (addr & 0x7fff) as usize,
             _ if self.has_banks() => {
-                self.banks.prg_bank(self.mapper, addr, self.prg.len()) * 0x2000
+                self.banks.prg_bank(self.mapper, addr, self.prg_rom_len) * 0x2000
                     + (addr & 0x1fff) as usize
             }
             7 => (self.latch & 0x0f) * 0x8000 + (addr & 0x7fff) as usize,
             _ => (addr & 0x7fff) as usize,
-        }) & (self.prg.len() - 1)
+        }) & (self.prg_rom_len - 1)
     }
 
     /// Write to the CPU bus at `$6000-$FFFF`: PRG RAM accepts writes where
@@ -1064,7 +1084,8 @@ impl Cartridge {
     /// conflicts the value ANDed with the ROM byte underneath.
     fn latched(&self, addr: u16, value: u8) -> usize {
         if self.bus_conflicts {
-            usize::from(value & self.cpu_read(addr))
+            // A conflict samples the cartridge before CPU-side substitution.
+            usize::from(value & self.prg[self.prg_offset(addr)])
         } else {
             usize::from(value)
         }

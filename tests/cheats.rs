@@ -30,10 +30,11 @@ fn indexed_freezes_precede_cpu_execution_and_reject_bad_replacements() {
         "+011:55",
         "0011:+5",
         "2000:44",
-        "0011:55+0012:66",
+        "0011:55+0012:66+",
+        "0011:55+2000:66",
         "0011?00:66",
         "éé:55",
-        "AAAAAA",
+        "AAAAAB",
     ] {
         assert!(
             host.session_mut().set_cheat(high, true, code).is_err(),
@@ -56,6 +57,115 @@ fn indexed_freezes_precede_cpu_execution_and_reject_bad_replacements() {
     host.session_mut().clear_cheats().unwrap();
     host.run_frames(1).unwrap();
     assert_eq!(byte(&host, 0), 0x12);
+}
+
+#[test]
+fn grouped_writes_are_one_atomic_slot_in_list_order() {
+    let rom = counter::counter_rom();
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let code = "0011:01+0012:02+1811:03";
+    host.session_mut().set_cheat(7, true, code).unwrap();
+    for bad in ["0011:FF+", "0011:FF+2000:AA", "0012:FF+ABCDEF"] {
+        assert!(host.session_mut().set_cheat(7, true, bad).is_err());
+        assert!(host.session_mut().set_cheat(7, false, bad).is_err());
+    }
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 0x11), byte(&host, 0x12)], [3, 2]);
+    let full = vec!["0012:05"; 1024].join("+");
+    host.session_mut().set_cheat(7, true, &full).unwrap();
+    assert!(host.session_mut().set_cheat(8, true, "0012:44").is_err());
+    host.run_frames(1).unwrap();
+    assert_eq!(byte(&host, 0x12), 5);
+}
+
+#[test]
+fn genie_patches_instruction_windows_without_changing_mirrored_rom_or_state() {
+    let mut rom = counter::counter_rom();
+    // LDX #$11; STA $10; LDA $8001; STA $11; JMP $C000. Mirrored at $8000.
+    rom[16..28].copy_from_slice(&[
+        0xa2, 0x11, 0x85, 0x10, 0xad, 1, 0x80, 0x85, 0x11, 0x4c, 0, 0xc0,
+    ]);
+    rom[16 + 0x3ffd] = 0xc0;
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    let context = StateContext::Rollback;
+    let mut state = vec![0; host.session().state_bytes_for(context)];
+    host.session().serialize_for(context, &mut state).unwrap();
+    // Replace LDX with LDA and #$11 with #$40, only in the upper mirror.
+    let group = "ozagae+AGAGPA+0012:5A";
+    host.session_mut().set_cheat(1, true, group).unwrap();
+    let mut patched = state.clone();
+    host.session().serialize_for(context, &mut patched).unwrap();
+    assert!(state == patched);
+    host.reset().unwrap();
+    host.session_mut().unserialize_for(context, &state).unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!(
+        [byte(&host, 16), byte(&host, 17), byte(&host, 18)],
+        [0x40, 0x11, 0x5a]
+    );
+    host.session_mut().set_cheat(1, false, group).unwrap();
+    host.session_mut().unserialize_for(context, &state).unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!(
+        [byte(&host, 16), byte(&host, 17), byte(&host, 18)],
+        [0x11, 0x11, 0xff]
+    );
+}
+
+#[test]
+fn genie_compares_the_original_byte_in_each_selected_uxrom_bank() {
+    let mut rom = vec![0; 16 + 4 * 16384];
+    rom[..7].copy_from_slice(b"NES\x1a\x04\x00\x20");
+    // Submapper 2: writes see the original ROM on the bus. Both banks
+    // have bit zero set, even when a patch clears that bit for CPU reads.
+    rom[7] = 8;
+    rom[8] = 0x20;
+    rom[16] = 0x19;
+    rom[16 + 16384] = 0x27;
+    // Fixed bank reads $8000 through bank 0 and then bank 1 into $12/$13.
+    let fixed = 16 + 3 * 16384;
+    let program = [
+        0xa2, 0, 0x8e, 0, 0x80, 0xad, 0, 0x80, 0x85, 0x12, 0xe8, 0x8e, 0, 0x80, 0xad, 0, 0x80,
+        0x85, 0x13, 0x4c, 0, 0xc0,
+    ];
+    rom[fixed..fixed + program.len()].copy_from_slice(&program);
+    rom[fixed + 0x3ffd] = 0xc0;
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    host.session_mut().set_cheat(1, true, "UZEAAEPO").unwrap(); // $19 -> $AB
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xab, 0x27]);
+    host.session_mut().set_cheat(2, true, "ILEAAAYZ").unwrap(); // $27 -> $35
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xab, 0x35]);
+    // Earlier unconditional substitution must not defeat later comparisons.
+    host.session_mut().set_cheat(0, true, "AAAAAA").unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0xab, 0x35]);
+    host.session_mut().set_cheat(3, true, "ZGAAAA").unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0x42, 0x42]);
+    host.session_mut().clear_cheats().unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0x19, 0x27]);
+}
+
+#[test]
+fn genie_leaves_mmc5_work_ram_alone_at_the_same_address() {
+    let mut rom = counter::counter_rom();
+    rom[6] = 0x52;
+    rom[16 + 0x3ffd] = 0xe0;
+    // Run in the fixed last page. Unlock work RAM and switch $8000
+    // between that RAM and PRG page zero; save both observations.
+    let program = [
+        0xa9, 2, 0x8d, 2, 0x51, 0xa9, 1, 0x8d, 3, 0x51, 0xa9, 0, 0x8d, 0x14, 0x51, 0xa9, 0x19,
+        0x8d, 0, 0x80, 0xad, 0, 0x80, 0x85, 0x12, 0xa9, 0x80, 0x8d, 0x14, 0x51, 0xad, 0, 0x80,
+        0x85, 0x13, 0x4c, 0, 0xe0,
+    ];
+    rom[16 + 0x2000..16 + 0x2000 + program.len()].copy_from_slice(&program);
+    let mut host = TestHost::<Core>::load(Content::Bytes(&rom)).unwrap();
+    host.session_mut().set_cheat(0, true, "ZGAAAA").unwrap();
+    host.run_frames(1).unwrap();
+    assert_eq!([byte(&host, 18), byte(&host, 19)], [0x19, 0x42]);
 }
 
 #[test]

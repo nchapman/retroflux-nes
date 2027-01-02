@@ -76,20 +76,26 @@ The core makes no achievement support declaration.
 ## Cheats
 
 Use RetroArch's **Emulator** cheat handler or the native session's
-`set_cheat(index, true, "0011:5A")`. Each entry takes exactly one raw
-`AAAA:VV` code: four hexadecimal address digits and two value digits,
-case-insensitive, without spaces or prefixes. Only internal CPU RAM and its
-mirrors (`$0000–$1FFF`) work. Game Genie, Pro Action Replay, compare codes,
-combined codes, I/O and cartridge memory aren't supported.
+`set_cheat(index, true, "0011:5A")`. Join codes in one entry with
+`+` or `;`, without spaces. Codes are case-insensitive. Up to 1,024 codes
+can be enabled across all entries.
+
+- Raw `AAAA:VV` writes a hexadecimal byte to internal CPU RAM or its mirrors
+  (`$0000–$1FFF`). Pro Action Replay, raw comparisons, I/O and cartridge
+  writes aren't supported.
+- Six-letter Game Genie codes substitute one PRG ROM byte at a CPU address
+  (`$8000–$FFFF`). Eight-letter codes also require the original byte in the
+  currently mapped bank to match. Neither changes the cartridge image.
 
 `0011:5A` writes `$5A` to `$11` before CPU execution each frame. The game
-can overwrite it during the frame. The highest enabled index wins when
-addresses alias. A rejected replacement leaves the old entry active.
+can overwrite it during the frame. Entries apply in increasing
+index order, then left to right. The last matching code wins. One bad
+component rejects the whole replacement and leaves the old entry active.
 Use `set_cheat(index, false, code)` with a valid code to remove one entry,
 or `clear_cheats()` to remove all. Neither undoes earlier writes.
 
 The list survives reset and state loads, including rollback. States contain
-RAM, not the list. Unloading clears it. See [compatibility and tests](docs/quality.md#ram-freezes).
+RAM, not the list. Unloading clears it. See [compatibility and tests](docs/quality.md#cheats).
 
 ## Build and test
 

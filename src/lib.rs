@@ -44,7 +44,7 @@ pub struct Core {
     /// Snapshot size for the loaded content.
     state_bytes: usize,
     settings: Settings,
-    freezes: cheats::Freezes,
+    codes: cheats::Codes,
     // The host may reject a live AV change. Keep presenting the accepted mode.
     display: Display,
     options_pending: bool,
@@ -65,7 +65,7 @@ impl Core {
         // once. Only temporary checkpoints restore the SDK battery too.
         frame.copy_save_ram_into(self.machine.save_ram_mut())?;
         self.machine.set_input(pads);
-        self.freezes.apply(&mut self.machine);
+        self.codes.apply(&mut self.machine);
         run(&mut self.machine);
         frame.copy_save_ram_from(self.machine.save_ram())?;
         frame.present_xrgb8888(
@@ -145,7 +145,7 @@ impl Emulator for Core {
             display: settings.display,
             options_pending: true,
             settings,
-            freezes: cheats::Freezes::default(),
+            codes: cheats::Codes::default(),
         })
     }
 
@@ -163,7 +163,7 @@ impl Emulator for Core {
     }
 
     fn cheats(&mut self) -> Option<&mut dyn retroflux_sdk::Cheats> {
-        Some(&mut self.freezes)
+        Some(self)
     }
 
     fn region(&self) -> Region {

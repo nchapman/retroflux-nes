@@ -118,6 +118,12 @@ fn export_preserves_live_memory_and_cheats_across_restores() {
         retro_cheat_set(u32::MAX, false, c"0000:20".as_ptr());
         retro_run();
         assert_eq!(*ram(), 0x22);
+        // Replace INC $00's operand at $80C7, then read the grouped freeze.
+        retro_cheat_set(7, true, c"0011:5A+POGAYA".as_ptr());
+        retro_run();
+        assert_eq!(*ram(), 0x22);
+        assert_eq!(*ram().add(0x11), 0x5b);
+        retro_cheat_set(7, true, c"0011:5A".as_ptr());
         retro_reset();
         *ram().add(0x11) = 0;
         retro_run();

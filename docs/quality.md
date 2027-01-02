@@ -32,7 +32,7 @@ with live battery data intact. The generic `LibretroSession` loader still
 stops on rejection, so [the restore probe](../tools/export-host/tests/restore.rs)
 checks recovery directly through the built library's C entry points.
 
-## RAM freezes
+## Cheats
 
 The [raw syntax](../README.md#cheats) and zero-page timing follow
 [FCEUmm fb919fb](https://github.com/libretro/libretro-fceumm/tree/fb919fb6fa881aaa6279b765d480220579e5c606/src):
@@ -40,18 +40,23 @@ The [raw syntax](../README.md#cheats) and zero-page timing follow
 `fceu.c` calls `FCEU_ApplyPeriodicCheats` from `cheat.c` after input and
 before the PPU loop (FCE Ultra, Xodnizel © 2002–2003, GPL-2.0-or-later).
 Here the same timing covers all internal RAM mirrors, **not** FCEUmm's
-read substitution above zero page. No ROM patches: a data-read hook alone
-would miss the CPU's direct opcode and operand windows.
+read substitution above zero page. For groups we support its `+` and `;`
+separators but reject malformed entries atomically instead of skipping parts.
+The address, value and optional comparison use `FCEUI_DecodeGG` in `cheat.c`
+as the format reference. We build CPU views at 8 KiB bank boundaries so
+data reads, instruction fetches and operands agree. Physical ROM, mapper
+bus conflicts and MMC5 RAM remain unpatched. These views are derived from
+the current cheat list and mapping, never taken from the save state.
 
-[RetroArch 826f279](https://github.com/libretro/RetroArch/blob/826f279e7aed41dce7687637e26ad0faf7920251/cheat_manager.c#L97-L122)
+[RetroArch 26292d0e9](https://github.com/libretro/RetroArch/blob/26292d0e9/cheat_manager.c)
 (Hans-Kristian Arntzen and Daniel De Matteis, GPL-3.0-or-later) clears
 and replays enabled emulator entries when applying its list. That's a
 frontend policy, not a requirement on callers. Unlike the pinned FCEUmm
 adapter, we honor sparse replacements and explicit disable. These sources
 informed behavior only; no reference code is included.
 
-[Native tests](../tests/cheats.rs) check mirror priority, rejection and
-rollback. The [cdylib probe](../tools/export-host/tests/restore.rs) calls
+[Native tests](../tests/cheats.rs) check priority, group rejection, rollback,
+bank comparisons, bus conflicts, MMC5 and mirrored opcode fetches. The [cdylib probe](../tools/export-host/tests/restore.rs) calls
 `retro_cheat_set` and `retro_cheat_reset` directly and checks reset, restore
 and reload. Both use the generated counter's `INC $00` to distinguish a
 CPU-visible write from a post-frame edit. Lab `d8d51d9` has no `cheats`

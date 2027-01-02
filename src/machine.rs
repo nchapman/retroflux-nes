@@ -225,6 +225,10 @@ impl Machine {
         self.ram.live().cells().get(index).map(std::cell::Cell::get)
     }
 
+    pub(crate) fn set_patches(&mut self, patches: Option<Box<crate::cheats::Patches>>) {
+        self.cart.set_patches(patches);
+    }
+
     pub(crate) fn write_ram(&mut self, offset: usize, value: u8) {
         self.ram.store(offset, value);
     }

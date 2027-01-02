@@ -1,5 +1,7 @@
 //! One trusted libretro load per test process. Exercise an N163 battery
 //! save across both adapters with the same original counter program.
+#[path = "support/checkpoint.rs"]
+mod checkpoint;
 #[path = "support/counter.rs"]
 mod counter;
 #[path = "support/export.rs"]
@@ -34,13 +36,13 @@ fn namco_battery_and_machine_state_are_shared_across_adapters() {
     }
     assert_eq!(pair.battery().unwrap().len(), 8192);
     assert_eq!(pair.battery().unwrap()[0], 4);
-    let checkpoint = pair.checkpoint().unwrap();
+    let checkpoint = checkpoint::capture(&mut pair);
     pair.restore_battery(&vec![42; 8192]).unwrap();
     pair.restore(&checkpoint).unwrap();
     pair.step(buttons(&[])).unwrap();
     assert_eq!(pair.battery().unwrap()[0], 43);
     pair.reset(LibretroSession::reset).unwrap();
     assert_eq!(pair.battery().unwrap()[0], 43);
-    pair.checkpoint().unwrap();
+    checkpoint::capture(&mut pair);
     pair.close(LibretroSession::close).unwrap();
 }

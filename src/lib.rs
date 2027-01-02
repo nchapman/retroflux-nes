@@ -1,18 +1,20 @@
 //! Native SDK adapter for the NES machine.
 //!
 //! [`Core`] runs one `Machine` and publishes what the host owns:
-//! the 2 KiB system RAM as a memory view, the cartridge's battery window as
+//! live 2 KiB CPU and nametable chips, the cartridge's battery window as
 //! save RAM (copied in before and out after every frame), and a versioned
 //! snapshot of everything but the ROM images and the frame output. A snapshot
 //! is validated against the loaded content before anything changes, so a
 //! refused restore leaves the machine as it was.
 #![forbid(unsafe_code)]
 
+mod cheats;
 mod four_score;
 mod machine;
 mod options;
 #[cfg(feature = "profile")]
 pub mod profile;
+mod ram;
 #[cfg(feature = "registers")]
 pub mod registers;
 mod snapshot;
@@ -33,7 +35,7 @@ use machine::Machine;
 use options::{Display, Settings};
 use retroflux_sdk::{
     AvInfo, CoreError, CoreInfo, CoreOption, Emulator, FrameContext, InputDescriptor, LoadConfig,
-    LoadContent, PixelFormat, Region, Step, Video,
+    LoadContent, MemoryLayout, PixelFormat, Region, StateSupport, Step, Video,
 };
 
 /// The NES core: one deterministic machine behind the SDK.
@@ -42,6 +44,7 @@ pub struct Core {
     /// Snapshot size for the loaded content.
     state_bytes: usize,
     settings: Settings,
+    codes: cheats::Codes,
     // The host may reject a live AV change. Keep presenting the accepted mode.
     display: Display,
     options_pending: bool,
@@ -59,9 +62,10 @@ impl Core {
         let pads = [0, 1].map(|port| self.settings.pad(frame.joypad(port)));
         // The host owns the battery: its bytes go in before the frame and come
         // back out after it, so a save restored between frames takes effect at
-        // once and a snapshot restore never rolls them back.
+        // once. Only temporary checkpoints restore the SDK battery too.
         frame.copy_save_ram_into(self.machine.save_ram_mut())?;
         self.machine.set_input(pads);
+        self.codes.apply(&mut self.machine);
         run(&mut self.machine);
         frame.copy_save_ram_from(self.machine.save_ram())?;
         frame.present_xrgb8888(
@@ -107,6 +111,7 @@ impl Emulator for Core {
         supports_no_content: false,
     };
 
+    const STATE_SUPPORT: StateSupport = StateSupport::Deterministic;
     // Machine::restore decodes into an owned clone. Even non-serialized
     // adapter state (including options_pending) changes only on success.
     const ATOMIC_RESTORE: bool = true;
@@ -140,6 +145,7 @@ impl Emulator for Core {
             display: settings.display,
             options_pending: true,
             settings,
+            codes: cheats::Codes::default(),
         })
     }
 
@@ -156,6 +162,10 @@ impl Emulator for Core {
         Ok(())
     }
 
+    fn cheats(&mut self) -> Option<&mut dyn retroflux_sdk::Cheats> {
+        Some(self)
+    }
+
     fn region(&self) -> Region {
         Region::Ntsc
     }
@@ -164,8 +174,8 @@ impl Emulator for Core {
         self.run(frame, Machine::run_frame)
     }
 
-    fn system_ram(&self) -> &[u8] {
-        self.machine.system_ram()
+    fn memory_layout(&self) -> MemoryLayout {
+        self.machine.memory_layout()
     }
 
     fn save_ram_bytes(&self) -> usize {

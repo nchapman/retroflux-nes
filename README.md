@@ -30,8 +30,27 @@ karaoke microphone input. The competition timer uses the default DIP setting.
 ## Saves
 
 The frontend manages battery-backed and EEPROM saves separately from save
-states. Loading a state won't roll back the live battery data. Back up
+states. Loading an ordinary state won't roll back the live battery data. Back up
 in-game saves separately and restore states with the same cartridge and mixer.
+
+Temporary checkpoints (`SameInstance`, `SameBinary` or `Rollback`) restore
+live save RAM too. The SDK core declares `StateSupport::Deterministic` for
+[corrected input replay](docs/quality.md#rollback-checkpoints) between
+compatible peers. Match the context, cartridge, core revision, options,
+custom palette data, enabled cheats and active AV mode. Start a new checkpoint history after
+changing settings. RetroArch 1.22.2 rewind uses `Normal`, so it leaves newer
+saves in place. The `.info` stays at `basic` pending frontend testing; this
+is not a rollback netplay or runahead qualification.
+
+**Mapper 118 (TxSROM) requires new save states.** Older states omitted the
+last PPU page that selects the nametable, so the core rejects them. Transfer
+progress with an in-game save where available. Other mappers keep the v1
+machine format, including mapper 69 (Sunsoft 5B), whose long-period tones
+now restore correctly in both mixers.
+
+Libretro now wraps states in an SDK header and reserves space for storage
+even for ordinary saves. The export still accepts compatible raw machine
+states as ordinary saves. Older exports won't read the new wrapped states.
 
 Bandai serial saves use 256 bytes (16), 512 bytes (157) or 128 bytes (159).
 Like the pinned libretro reference, mapper 19 exposes its 8 KiB work RAM
@@ -44,6 +63,39 @@ in-game save to carry progress over where available.
 For states from v0.2.1, select `reference` under **Audio mixer** and reload
 the cartridge before loading the state. The default changed to `bandlimited`
 in v0.3.0.
+
+## Live memory
+
+The libretro system and video RAM IDs expose two writable 2 KiB chips. The
+CPU's internal RAM repeats four times at `$0000–$1FFF`. Video RAM is the
+console's physical nametable RAM (CIRAM), **not** a flat PPU bus. The
+[static map](docs/quality.md#live-ram-and-address-maps) omits switched pages
+and cartridge windows. Battery saves still use the separate save RAM ID.
+The core makes no achievement support declaration.
+
+## Cheats
+
+Use RetroArch's **Emulator** cheat handler or the native session's
+`set_cheat(index, true, "0011:5A")`. Join codes in one entry with
+`+` or `;`, without spaces. Codes are case-insensitive. Up to 1,024 codes
+can be enabled across all entries.
+
+- Raw `AAAA:VV` writes a hexadecimal byte to internal CPU RAM or its mirrors
+  (`$0000–$1FFF`). Pro Action Replay, raw comparisons, I/O and cartridge
+  writes aren't supported.
+- Six-letter Game Genie codes substitute one PRG ROM byte at a CPU address
+  (`$8000–$FFFF`). Eight-letter codes also require the original byte in the
+  currently mapped bank to match. Neither changes the cartridge image.
+
+`0011:5A` writes `$5A` to `$11` before CPU execution each frame. The game
+can overwrite it during the frame. Entries apply in increasing
+index order, then left to right. The last matching code wins. One bad
+component rejects the whole replacement and leaves the old entry active.
+Use `set_cheat(index, false, code)` with a valid code to remove one entry,
+or `clear_cheats()` to remove all. Neither undoes earlier writes.
+
+The list survives reset and state loads, including rollback. States contain
+RAM, not the list. Unloading clears it. See [compatibility and tests](docs/quality.md#cheats).
 
 ## Build and test
 
@@ -63,7 +115,7 @@ mise run build:export
 - `check` runs formatting, lints, Rust docs and tests, including [native vs.
   libretro comparisons](tests/parity.rs) on generated cartridges.
 - `doctor:public` checks metadata and public pins, not gameplay. The first
-  Lab run builds and caches revision `d8d51d9` from GitHub with Cargo.
+  Lab run builds and caches revision `065d645` from GitHub with Cargo.
 - `build:export` builds the locked release workspace under `target/release/`.
   Keep `Cargo.lock` committed.
 
@@ -126,7 +178,7 @@ an edited file.
 
 ## Development
 
-The native [Retroflux SDK](https://github.com/nchapman/retroflux-sdk/blob/d8d51d9d1b6ef8e4c197e51a0093dd13b701de80/CORE_SDK.md)
+The native [Retroflux SDK](https://github.com/nchapman/retroflux-sdk/blob/065d6457c93a141e8b6245dc41413fd97d7efe5b/CORE_SDK.md)
 adapter and libretro export share one Rust machine. Read the [architecture](PLAN.md)
 and [roadmap](ROADMAP.md) before implementing devices. For development only,
 set `RETROFLUX_LAB` to the absolute path of a trusted Lab executable to

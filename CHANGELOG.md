@@ -1,5 +1,17 @@
 # Retroflux NES changelog
 
+## Unreleased
+
+- **Mapper 118 (TxSROM) needs new save states.** Older states lack the
+  nametable selection needed to resume correctly. Use an in-game save
+  where available. Also fix long-period Sunsoft 5B tones after restore.
+- [Temporary checkpoints](README.md#saves) restore battery RAM; ordinary
+  states leave it alone. Older libretro exports can't read newly wrapped
+  states. Back up saves before upgrading.
+- Expose live CPU and nametable RAM and support [internal RAM freezes and
+  Game Genie codes](README.md#cheats) through the SDK and libretro.
+- Leave the fetched DMC sample on the CPU data bus for unmapped reads.
+
 ## 0.4.0 — 2027-01-01
 
 - Correct sprite and scanline timing, DMC fetches, mapper interrupts and reset behavior.

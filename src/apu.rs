@@ -1134,8 +1134,9 @@ impl Apu {
         &mut self,
         fc: u32,
         cart: &mut crate::board::Cartridge,
+        open_bus: &mut u8,
     ) -> u32 {
-        let dma = self.settle(fc, &mut |a| cart.cpu_read(a));
+        let dma = self.settle(fc, &mut |a| cart.dmc_read(a, open_bus));
         cart.flush_audio(self, fc + dma, None);
         self.mix(fc + dma);
         dma

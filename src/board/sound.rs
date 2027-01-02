@@ -27,10 +27,18 @@ snapshot_record!(Expansion {
 });
 
 impl Expansion {
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn valid(&self, mapper: u16) -> bool {
         self.select < 14
-            && self.phase.iter().all(|&v| i32::try_from(v).is_ok())
             && self.cursor.iter().all(|&v| v < 16)
+            // A period write need not reload the counter. Bound it by the
+            // largest possible reload, not the currently programmed period.
+            && self.phase.iter().enumerate().all(|(i, &phase)| match (mapper, i) {
+                (19, _) => i32::try_from(phase).is_ok(), // N163 wraps signed
+                (26, 0..=1) => (0..=4096 << 17).contains(&phase), // VRC6 pulse
+                (26, 2) => (0..=4096 << 18).contains(&phase), // VRC6 saw
+                (69, 0..=2) => (0..=4096 << 21).contains(&phase), // Sunsoft 5B
+                _ => phase == 0,
+            })
     }
 
     pub(super) fn write(&mut self, a: u16, v: u8) {
@@ -182,6 +190,32 @@ impl Expansion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_phase_bounds_follow_the_mapper_and_voice() {
+        for (mapper, voice, min, max) in [
+            (19, 7, i64::from(i32::MIN), i64::from(i32::MAX)),
+            (26, 0, 0, 1 << 29),
+            (26, 1, 0, 1 << 29),
+            (26, 2, 0, 1 << 30),
+            (26, 3, 0, 0),
+            (69, 0, 0, 1 << 33),
+            (69, 1, 0, 1 << 33),
+            (69, 2, 0, 1 << 33),
+            (69, 3, 0, 0),
+            (18, 0, 0, 0),
+        ] {
+            let mut sound = Expansion::default();
+            for phase in [min - 1, min, max, max + 1, i64::MIN, i64::MAX] {
+                sound.phase[voice] = phase;
+                assert_eq!(
+                    sound.valid(mapper),
+                    (min..=max).contains(&phase),
+                    "mapper {mapper}, voice {voice}, phase {phase}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn namco_phase_wraps_like_the_reference_on_a_slow_voice() {

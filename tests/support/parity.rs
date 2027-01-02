@@ -129,11 +129,29 @@ impl Parity {
         self.check_memory();
     }
 
+    pub fn cpu_byte(&self, address: usize) -> u8 {
+        let session = self.native.session();
+        session
+            .memory_map()
+            .unwrap()
+            .view(session)
+            .unwrap()
+            .read("", address)
+            .unwrap()
+    }
+
     fn check_memory(&mut self) {
         let system = self
             .session
             .read_memory(&mut self.exported.host(), MemoryRegion::SystemRam);
-        assert_eq!(system.unwrap(), self.native.session().system_ram());
+        let video = self
+            .session
+            .read_memory(&mut self.exported.host(), MemoryRegion::VideoRam);
+        let native = self.native.session();
+        let map = native.memory_map().unwrap();
+        let view = map.view(native).unwrap();
+        assert_eq!(system.unwrap(), view.system_ram().bytes().as_ref());
+        assert_eq!(video.unwrap(), view.video_ram().bytes().as_ref());
         let mut battery = vec![0; self.native.session().battery().len()];
         self.session
             .read_save_ram(&mut self.exported.host(), &mut battery)

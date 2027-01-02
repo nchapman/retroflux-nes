@@ -55,7 +55,7 @@ impl Rows {
     }
 }
 
-impl Ppu {
+impl<R: crate::ram::Ram> Ppu<R> {
     pub(super) fn finish_background(&mut self, cart: &mut Cartridge) {
         if self.raster.firsttile != 0 || !self.screen_on() || !cart.cacheable_nametables() {
             #[cfg(feature = "profile")]
@@ -144,8 +144,8 @@ impl Ppu {
         };
         inputs.palette.copy_from_slice(&self.pal[..16]);
         for (i, base) in pages.into_iter().enumerate() {
-            inputs.tiles[i].copy_from_slice(&self.vram[base + tile..][..32]);
-            inputs.attributes[i].copy_from_slice(&self.vram[base + attr..][..8]);
+            inputs.tiles[i] = self.vram.block(base + tile);
+            inputs.attributes[i] = self.vram.block(base + attr);
         }
         inputs
     }

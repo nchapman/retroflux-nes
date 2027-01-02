@@ -12,8 +12,11 @@ use crate::cpu::{Bus, Cpu};
 use crate::ppu::Ppu;
 #[cfg(feature = "profile")]
 use crate::profile::{Counter, add};
+use crate::ram::{Chip, Ram, SIZE};
 use crate::rom::{self, Mirroring, Rom};
-use retroflux_sdk::{Button, Joypad, StereoSample};
+use retroflux_sdk::{
+    Button, Joypad, MemoryDescriptor, MemoryFlags, MemoryLayout, MemorySource, StereoSample,
+};
 #[cfg(feature = "watch")]
 use retroflux_trace::watch::Watch;
 
@@ -29,7 +32,6 @@ const FRAME_DOTS: u64 = 89_342;
 
 /// Snapshot header: the magic, a format version, the mode and the content identity.
 const SNAPSHOT_MAGIC: [u8; 6] = *b"RFXNES";
-const SNAPSHOT_VERSION: u16 = 1;
 const SNAPSHOT_MODE_NTSC: u8 = 1;
 const SNAPSHOT_MODE_NTSC_BANDLIMITED: u8 = 2;
 const SNAPSHOT_HEADER: usize = 17;
@@ -123,9 +125,9 @@ pub struct Machine {
     identity: u64,
     cpu: Cpu,
     apu: Apu,
-    ppu: Ppu,
+    ppu: Ppu<Chip>,
     cart: Cartridge,
-    ram: [u8; 2048],
+    ram: Chip,
     ports: Ports,
     /// CPU data-bus latch: the last byte read (the reference's open bus).
     open_bus: u8,
@@ -160,15 +162,13 @@ impl Machine {
     /// Build a machine from a parsed ROM.
     pub fn new(rom: &Rom) -> Result<Self, rom::RomError> {
         let cart = Cartridge::new(rom)?;
-        let mut ram = [0u8; 2048];
-        ram.fill(0xff);
         Ok(Self {
             identity: content_identity(rom),
             cpu: Cpu::power(),
             apu: Apu::power(),
-            ppu: Ppu::power(),
+            ppu: Ppu::with_vram(Chip::new(0)),
             cart,
-            ram,
+            ram: Chip::new(0xff),
             ports: Ports {
                 four_score: crate::four_score::connected(&rom.prg, &rom.chr),
                 ..Ports::default()
@@ -183,9 +183,54 @@ impl Machine {
         })
     }
 
-    /// The console's 2 KiB work RAM.
-    pub fn system_ram(&self) -> &[u8] {
-        &self.ram
+    pub fn memory_layout(&self) -> MemoryLayout {
+        let system = self.ram.live();
+        let video = self.ppu.vram.live();
+        MemoryLayout {
+            system: Some(system.clone()),
+            video: Some(video.clone()),
+            descriptors: vec![
+                MemoryDescriptor {
+                    source: MemorySource::Live(system.clone()),
+                    flags: MemoryFlags {
+                        system_ram: true,
+                        ..Default::default()
+                    },
+                    select: 0x1e000,
+                    disconnect: 0x1800,
+                    len: SIZE,
+                    ..Default::default()
+                },
+                // Physical offsets only: the board can switch PPU pages at runtime.
+                MemoryDescriptor {
+                    source: MemorySource::Live(video.clone()),
+                    flags: MemoryFlags {
+                        video_ram: true,
+                        ..Default::default()
+                    },
+                    // RetroArch's numeric memdesc_find ignores space names.
+                    // Give CIRAM a non-overlapping range above the CPU bus.
+                    space: "CIRAM",
+                    start: 0x10000,
+                    len: SIZE,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "watch")]
+    pub fn peek_ram(&self, index: usize) -> Option<u8> {
+        self.ram.live().cells().get(index).map(std::cell::Cell::get)
+    }
+
+    pub(crate) fn set_patches(&mut self, patches: Option<Box<crate::cheats::Patches>>) {
+        self.cart.set_patches(patches);
+    }
+
+    pub(crate) fn write_ram(&mut self, offset: usize, value: u8) {
+        self.ram.store(offset, value);
     }
 
     /// Cartridge save storage, including serial EEPROM where present.
@@ -200,6 +245,15 @@ impl Machine {
 
     pub(crate) fn enable_bandlimited(&mut self) {
         self.apu.bandlimited = true;
+    }
+
+    fn snapshot_version(&self) -> u16 {
+        // TxSROM v1 omitted the last PPU page. It cannot be recovered from
+        // the MMC3 registers or inferred from the destination machine.
+        match self.cart.mapper() {
+            118 => 2,
+            _ => 1,
+        }
     }
 
     fn snapshot_mode(&self) -> u8 {
@@ -217,7 +271,7 @@ impl Machine {
     pub fn encode(&self, bytes: &mut [u8]) -> Result<(), SnapshotError> {
         let mut w = Writer::new(bytes);
         w.bytes(&SNAPSHOT_MAGIC)?;
-        w.version(SNAPSHOT_VERSION)?;
+        w.version(self.snapshot_version())?;
         w.write(&self.snapshot_mode())?;
         w.write(&self.identity)?;
         self.put(&mut w)?;
@@ -247,7 +301,7 @@ impl Machine {
     /// does not decode.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
         let header = bytes.get(..SNAPSHOT_HEADER).ok_or(SnapshotError::Format)?;
-        if header[..6] != SNAPSHOT_MAGIC || header[6..8] != SNAPSHOT_VERSION.to_le_bytes() {
+        if header[..6] != SNAPSHOT_MAGIC || header[6..8] != self.snapshot_version().to_le_bytes() {
             return Err(SnapshotError::Format);
         }
         let identity = u64::from_le_bytes(
@@ -270,6 +324,8 @@ impl Machine {
         r.finish()?;
         decoded.validate_snapshot()?;
         decoded.ppu.invalidate_caches();
+        self.ram.commit(&mut decoded.ram);
+        self.ppu.vram.commit(&mut decoded.ppu.vram);
         *self = decoded;
         Ok(())
     }
@@ -381,7 +437,9 @@ impl Machine {
         let ran = (self.cpu.ts - self.frame_end_ts) as u32;
         // A DMC DMA at the boundary extends the reference's timestamp; the PPU
         // does not run those cycles, so the dot origin follows the CPU.
-        let dma = self.apu.cartridge_frame_end(ran, &mut self.cart);
+        let dma = self
+            .apu
+            .cartridge_frame_end(ran, &mut self.cart, &mut self.open_bus);
         self.cpu.ts += u64::from(dma);
         self.cpu.hook_ts += u64::from(dma);
         #[cfg(feature = "profile")]
@@ -449,8 +507,8 @@ fn register_address(addr: u16) -> Option<u32> {
 
 /// Split-borrow bus view handed to the CPU.
 struct BusView<'a> {
-    ram: &'a mut [u8; 2048],
-    ppu: &'a mut Ppu,
+    ram: &'a mut Chip,
+    ppu: &'a mut Ppu<Chip>,
     apu: &'a mut Apu,
     cart: &'a mut Cartridge,
     ports: &'a mut Ports,
@@ -621,8 +679,9 @@ impl BusView<'_> {
             #[cfg(feature = "profile")]
             add(Counter::OamBulk, 1);
             self.catch_up();
-            let bytes = &self.ram.as_chunks::<256>().0[usize::from(page & 7)];
-            self.ppu.transfer_oam(bytes);
+            let base = usize::from(page & 7) << 8;
+            let bytes = self.ram.block(base);
+            self.ppu.transfer_oam(&bytes);
             *self.open_bus = bytes[255];
             return;
         }
@@ -666,7 +725,7 @@ impl BusView<'_> {
                 .read_prg(addr)
                 .unwrap_or_else(|| self.read_device(addr, ts))
         } else if addr < 0x2000 {
-            self.ram[(addr & 0x7ff) as usize]
+            self.ram.load((addr & 0x7ff) as usize)
         } else {
             self.read_device(addr, ts)
         };
@@ -734,8 +793,8 @@ impl Bus for BusView<'_> {
         if addr < 0x2000 {
             let offset = usize::from(addr & 0x7ff);
             #[cfg(feature = "watch")]
-            let before = self.ram[offset];
-            self.ram[offset] = value;
+            let before = self.ram.load(offset);
+            self.ram.store(offset, value);
             #[cfg(feature = "watch")]
             if let Some(watch) = &mut self.watch {
                 let location = retroflux_sdk::Location {
@@ -747,7 +806,7 @@ impl Bus for BusView<'_> {
                     addr.into(),
                     self.instruction_pc.map(u64::from),
                     before,
-                    self.ram[offset],
+                    self.ram.load(offset),
                 );
             }
         } else {
@@ -764,7 +823,8 @@ impl Bus for BusView<'_> {
         }
         self.poll_devices = true;
         let per_ts = (ts - self.frame_end_ts) as u32;
-        self.apu.sync(per_ts, &mut |a| self.cart.cpu_read(a))
+        self.apu
+            .sync(per_ts, &mut |a| self.cart.dmc_read(a, self.open_bus))
     }
 }
 
@@ -934,7 +994,7 @@ mod tests {
     #[test]
     fn cnrom_bank_write_keeps_the_reached_tiles_on_the_old_bank() {
         let mut m = Machine::new(&cnrom_rom()).unwrap();
-        m.ppu.vram[..0x3c0].fill(1);
+        m.ppu.vram.fill(0..0x3c0, 1);
         mid_line(&mut m);
         // Tiles 0..=14 are reached: they keep bank 0, the rest switch to bank 1.
         m.bus().write(0x8000, 1, 3672);
@@ -975,12 +1035,77 @@ mod tests {
         parse(&v).unwrap()
     }
 
+    /// Write registers once from the fixed $E000 bank, then idle.
+    fn write_then_idle(image: &mut Rom, registers: &[(u16, u8)]) {
+        let mut program = Vec::new();
+        for &(addr, value) in registers {
+            program.extend([0xa9, value, 0x8d, addr as u8, (addr >> 8) as u8]);
+        }
+        program.extend([0x4c, program.len() as u8, 0xe0]);
+        image.prg[0x6000..0x6000 + program.len()].copy_from_slice(&program);
+        image.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0xe0]);
+    }
+
+    #[test]
+    fn txsrom_checkpoint_preserves_the_table_for_the_first_ppudata_write() {
+        let mut image = page_nametable_rom(118);
+        // CHR page 2 selects the second table; $2800 observes that page.
+        write_then_idle(
+            &mut image,
+            &[(0x8000, 1), (0x8001, 0x80), (0x2006, 0x28), (0x2006, 0)],
+        );
+        for bandlimited in [false, true] {
+            let mut fresh = Machine::new(&image).unwrap();
+            if bandlimited {
+                fresh.enable_bandlimited();
+            }
+            let mut source = fresh.clone();
+            for offset in 0..3 {
+                source.run_frame();
+                let checkpoint = source.snapshot();
+                let ts = source.frame_end_ts;
+                let mut used = source.clone();
+                used.bus().write(0x2006, 0x24, ts);
+                used.bus().write(0x2006, 0, ts);
+                // The write uses the current table *before* observing the next address.
+                source.bus().write(0x2007, 99, ts);
+                assert_eq!(source.ppu.vram.load(0x400 + offset), 99);
+                for mut target in [fresh.clone(), used] {
+                    target.restore(&checkpoint).unwrap();
+                    assert!(target.snapshot() == checkpoint);
+                    target.bus().write(0x2007, 99, ts);
+                    assert_eq!(target.ppu.vram.load(0x400 + offset), 99);
+                    assert!(target.snapshot() == source.snapshot());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn txsrom_checkpoint_rejects_missing_or_invalid_fetch_pages_atomically() {
+        let mut m = Machine::new(&page_nametable_rom(118)).unwrap();
+        m.cart.observe_ppu(0x1c00);
+        let clean = m.snapshot();
+        assert_eq!(&clean[6..8], &2u16.to_le_bytes());
+        // v2 adds the last observed page at the end of the cartridge record.
+        let page = SNAPSHOT_HEADER + m.cpu.size() + m.apu.size() + m.ppu.size() + m.cart.size() - 1;
+        assert_eq!(clean[page], 7);
+        let mut bad = clean.clone();
+        bad[page] = 8;
+        assert!(matches!(m.restore(&bad), Err(SnapshotError::Value(_))));
+        bad.remove(page);
+        assert!(m.restore(&bad).is_err());
+        bad[6] = 1;
+        assert_eq!(m.restore(&bad), Err(SnapshotError::Format));
+        assert!(m.snapshot() == clean);
+    }
+
     #[test]
     fn chr_page_nametables_switch_before_the_reached_tiles_are_drawn() {
         for (mapper, bank) in [(118, 0x82), (95, 0x22)] {
             let mut m = Machine::new(&page_nametable_rom(mapper)).unwrap();
-            m.ppu.vram[..0x3c0].fill(1);
-            m.ppu.vram[0x400..0x7c0].fill(2);
+            m.ppu.vram.fill(0..0x3c0, 1);
+            m.ppu.vram.fill(0x400..0x7c0, 2);
             mid_line(&mut m);
             m.bus().write(0x8000, 0, 3672);
             m.bus().write(0x8001, bank, 3672);
@@ -1000,7 +1125,7 @@ mod tests {
     #[test]
     fn mmc1_fifth_bit_catches_the_line_up() {
         let mut m = Machine::new(&mmc1_rom()).unwrap();
-        m.ppu.vram[..0x3c0].fill(1);
+        m.ppu.vram.fill(0..0x3c0, 1);
         mid_line(&mut m);
         for _ in 0..4 {
             m.bus().write(0xa000, 1, 3672);
@@ -1018,7 +1143,7 @@ mod tests {
     #[test]
     fn mmc1_reset_write_catches_the_line_up_and_guards_the_next_two_cycles() {
         let mut m = Machine::new(&mmc1_rom()).unwrap();
-        m.ppu.vram[..0x3c0].fill(1);
+        m.ppu.vram.fill(0..0x3c0, 1);
         mid_line(&mut m);
         m.bus().write(0x8000, 0x80, 3672);
         assert_eq!(m.ppu.tiles_drawn(), 15, "the reset write flushes the line");
@@ -1101,13 +1226,14 @@ mod tests {
         for _ in 0..4 {
             m.run_frame();
         }
-        assert!(m.ram[0] > 0, "the handler ran");
+        assert!(m.ram.load(0) > 0, "the handler ran");
         let mut m = Machine::new(&mmc3_irq_rom(0x18)).unwrap();
         for _ in 0..4 {
             m.run_frame();
         }
         assert_eq!(
-            m.ram[0], 0,
+            m.ram.load(0),
+            0,
             "both pattern tables at $1000 suppress the hook"
         );
     }
@@ -1122,8 +1248,8 @@ mod tests {
             m.cart.ppu_write(0x10 + row, 0xff);
             m.cart.ppu_write(0x28 + row, 0xff);
         }
-        m.ppu.vram[..0x3c0].fill(1);
-        m.ppu.vram[0x400..0x7c0].fill(2);
+        m.ppu.vram.fill(0..0x3c0, 1);
+        m.ppu.vram.fill(0x400..0x7c0, 2);
         mid_line(&mut m);
         // AxROM latches from `$4020`: bit 4 picks single-screen nametable 1.
         m.bus().write(0x6000, 0x10, 3672);
@@ -1278,12 +1404,12 @@ mod tests {
         }
         // The first two frames are the PPU's warm-up; after that one
         // acknowledged IRQ per frame (an unacknowledged line would re-enter).
-        assert_eq!(m.ram[0], 2, "one acknowledged IRQ per drawn frame");
+        assert_eq!(m.ram.load(0), 2, "one acknowledged IRQ per drawn frame");
         let mut m = Machine::new(&mmc5_irq_rom(0x00)).unwrap();
         for _ in 0..4 {
             m.run_frame();
         }
-        assert_eq!(m.ram[0], 0, "disabled");
+        assert_eq!(m.ram.load(0), 0, "disabled");
     }
 
     /// Pads that change every frame so the ports stay in motion.
@@ -1295,6 +1421,45 @@ mod tests {
             )
         };
         [bits(frame), bits(frame + 7)]
+    }
+
+    #[test]
+    fn sunsoft_checkpoint_resumes_a_maximum_period_tone_in_both_mixers() {
+        let mut image = cnrom_rom();
+        image.mapper = 69;
+        write_then_idle(
+            &mut image,
+            &[
+                (0xc000, 0),
+                (0xe000, 255),
+                (0xc000, 1),
+                (0xe000, 15),
+                (0xc000, 8),
+                (0xe000, 15),
+            ],
+        );
+        for bandlimited in [false, true] {
+            let mut fresh = Machine::new(&image).unwrap();
+            if bandlimited {
+                fresh.enable_bandlimited();
+            }
+            let mut source = fresh.clone();
+            source.run_frame();
+            for _ in 0..4 {
+                let checkpoint = source.snapshot();
+                source.run_frame();
+                for mut target in [fresh.clone(), source.clone()] {
+                    target.restore(&checkpoint).unwrap();
+                    assert!(target.snapshot() == checkpoint);
+                    target.run_frame();
+                    assert_eq!(
+                        StereoSample::as_pairs(target.samples()),
+                        StereoSample::as_pairs(source.samples())
+                    );
+                    assert!(target.snapshot() == source.snapshot());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1342,13 +1507,7 @@ mod tests {
         ] {
             let mut image = cnrom_rom();
             image.mapper = mapper;
-            let mut program = Vec::new();
-            for &(addr, value) in registers {
-                program.extend([0xa9, value, 0x8d, addr as u8, (addr >> 8) as u8]);
-            }
-            program.extend([0x4c, program.len() as u8, 0xe0]);
-            image.prg[0x6000..0x6000 + program.len()].copy_from_slice(&program);
-            image.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0xe0]);
+            write_then_idle(&mut image, registers);
             for bandlimited in [false, true] {
                 let mut m = Machine::new(&image).unwrap();
                 if bandlimited {
@@ -1390,7 +1549,7 @@ mod tests {
         let mut exact = fast.clone();
         fast.run_frame();
         exact.run::<false>();
-        assert_eq!(fast.system_ram()[0], 1);
+        assert_eq!(fast.ram.load(0), 1);
         assert!(fast.snapshot() == exact.snapshot());
     }
 
@@ -1409,7 +1568,7 @@ mod tests {
             rows[..8].fill(tile as u8);
         }
         let mut fast = Machine::new(&rom).unwrap();
-        fast.ppu.vram.fill(0);
+        fast.ppu.vram.fill(0..SIZE, 0);
         let mut slow = fast.clone();
         for frame in 0..8 {
             fast.run_frame();
@@ -1495,7 +1654,7 @@ mod tests {
         rom.chr[..8].fill(0xff);
         rom.chr[0x1000..0x1008].fill(3);
         let mut fast = Machine::new(&rom).unwrap();
-        fast.ppu.vram.fill(0);
+        fast.ppu.vram.fill(0..SIZE, 0);
         let mut slow = fast.clone();
         for frame in 0..60 {
             fast.run_frame();
@@ -1503,7 +1662,7 @@ mod tests {
             assert!(fast.snapshot() == slow.snapshot(), "frame {frame}");
         }
         assert!(
-            (50..62).contains(&fast.ram[0x10]),
+            (50..62).contains(&fast.ram.load(0x10)),
             "sprite 0 hits each frame"
         );
     }
@@ -1522,7 +1681,7 @@ mod tests {
         rom.prg[..code.len()].copy_from_slice(&code);
         rom.prg[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
         let mut fast = Machine::new(&rom).unwrap();
-        fast.ppu.vram.fill(1);
+        fast.ppu.vram.fill(0..SIZE, 1);
         fast.ppu.pal = std::array::from_fn(|i| i as u8);
         let mut slow = fast.clone();
         for _ in 0..6 {
@@ -1587,8 +1746,8 @@ mod tests {
     #[test]
     fn registers_count_oam_dma_from_ram_and_device_pages() {
         let mut machine = Machine::new(&cnrom_rom()).unwrap();
-        machine.ram[..256].fill(0x55);
-        machine.ram[255] = 0xaa;
+        machine.ram.fill(0..256, 0x55);
+        machine.ram.store(255, 0xaa);
         let mut normal = machine.clone();
         normal.bus().run_oam_dma::<true>(0, 0);
         let (_, rows) = crate::registers::capture(|| machine.bus().run_oam_dma::<true>(0, 0));
@@ -1626,7 +1785,9 @@ mod tests {
     #[test]
     fn ram_dma_matches_bus_transfers_including_mirrors_wrap_and_latches() {
         let mut fast = Machine::new(&cnrom_rom()).unwrap();
-        fast.ram = std::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+        for i in 0..SIZE {
+            fast.ram.store(i, (i ^ (i >> 8)) as u8);
+        }
         for (page, addr) in [(0, 0), (0x1f, 0), (9, 2), (0x12, 0xfd), (7, 8)] {
             fast.bus().write(0x2003, addr, 0);
             let mut slow = fast.clone();
@@ -1670,7 +1831,7 @@ mod tests {
         m.cpu.ts += 140;
         m.frame_end_ts = m.cpu.ts;
         m.run_frame();
-        assert_eq!(m.ram[0x10] & 0x80, 0);
+        assert_eq!(m.ram.load(0x10) & 0x80, 0);
     }
 
     #[test]
@@ -1724,7 +1885,7 @@ mod tests {
                 slow.run::<false>();
                 assert!(fast.snapshot() == slow.snapshot());
             }
-            assert_eq!(fast.ram[0x10], 3); // $ff + four live vblanks
+            assert_eq!(fast.ram.load(0x10), 3); // $ff + four live vblanks
         }
     }
 
@@ -1756,7 +1917,9 @@ mod tests {
         assert_eq!(cpu.pc, 0x9234);
         assert_eq!(bus.read(0x4018, 0), 0x92);
         // In RAM, a JSR can overwrite its own high operand via the stack.
-        bus.ram[0x1fb..=0x1fd].copy_from_slice(&[0x20, 0x78, 0xff]);
+        for (i, b) in [0x20, 0x78, 0xff].into_iter().enumerate() {
+            bus.ram.store(0x1fb + i, b);
+        }
         cpu.pc = 0x1fb;
         cpu.s = 0xfd;
         cpu.step(&mut bus);
@@ -1802,7 +1965,7 @@ mod tests {
                     StereoSample::as_pairs(original.samples()),
                     StereoSample::as_pairs(fresh.samples())
                 );
-                assert_eq!(original.system_ram(), fresh.system_ram());
+                assert_eq!(original.ram.live().snapshot(), fresh.ram.live().snapshot());
             }
         }
     }

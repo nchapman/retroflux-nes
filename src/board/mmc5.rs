@@ -305,6 +305,7 @@ impl Cartridge {
             0x5206 => (product >> 8) as u8,
             0x5c00..=0x5fff => self.ex_ram[addr as usize & 0x3ff],
             0x6000..=0xffff => match self.mmc5_slot(addr) {
+                Mmc5Slot::Rom(_) if addr >= 0x8000 => self.read_prg(addr).expect("mapped ROM"),
                 Mmc5Slot::Rom(o) => self.prg[o + (addr as usize & 0x1fff)],
                 Mmc5Slot::Wram(o) => self.prg_ram[o + (addr as usize & 0x1fff)],
                 Mmc5Slot::Open => 0,
@@ -394,7 +395,8 @@ impl Cartridge {
 
     /// Derive the MMC5 CPU layout from the PRG registers.
     fn mmc5_sync_prg(&mut self) {
-        self.mmc5.sync_prg(self.prg.len(), self.prg_ram.len() >> 13);
+        self.mmc5
+            .sync_prg(self.prg_rom_len, self.prg_ram.len() >> 13);
     }
 
     /// The CHR bank (and its size in bytes) MMC5's sprite registers show at
@@ -433,11 +435,15 @@ impl Cartridge {
     }
 
     #[inline]
-    pub(super) fn mmc5_nametable_read(&self, addr: u16, vram: &[u8]) -> u8 {
+    pub(super) fn mmc5_nametable_read<R: crate::ram::Ram + ?Sized>(
+        &self,
+        addr: u16,
+        vram: &R,
+    ) -> u8 {
         let within = addr as usize & 0x3ff;
         match self.mmc5.nt >> ((addr as usize >> 9) & 6) & 3 {
-            0 => vram[within],
-            1 => vram[0x400 + within],
+            0 => vram.load(within),
+            1 => vram.load(0x400 + within),
             2 => self.ex_ram[within],
             _ => self.mmc5_fill(within),
         }
@@ -456,11 +462,16 @@ impl Cartridge {
         }
     }
 
-    pub(super) fn mmc5_nametable_write(&mut self, addr: u16, value: u8, vram: &mut [u8]) {
+    pub(super) fn mmc5_nametable_write<R: crate::ram::Ram + ?Sized>(
+        &mut self,
+        addr: u16,
+        value: u8,
+        vram: &mut R,
+    ) {
         let within = addr as usize & 0x3ff;
         match self.mmc5.nt >> ((addr as usize >> 9) & 6) & 3 {
-            0 => vram[within] = value,
-            1 => vram[0x400 + within] = value,
+            0 => vram.store(within, value),
+            1 => vram.store(0x400 + within, value),
             2 => self.ex_ram[within] = value,
             _ => {}
         }

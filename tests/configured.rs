@@ -46,14 +46,13 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
     // Cancel each opposed axis independently, keeping A and any single direction.
     for (pad, expected) in [(0x71, 0x41), (0xe1, 0x21), (0xf1, 0x01)] {
         p.frame([pad, 0]);
-        assert_eq!(p.native.session().system_ram()[1], expected);
+        assert_eq!(p.cpu_byte(1), expected);
     }
     p.check_display(240, 256.0 / 240.0, true);
     let checkpoint = p.native.capture_state().unwrap();
-    assert_eq!(
-        p.session.capture_state(&mut p.exported.host()).unwrap(),
-        checkpoint
-    );
+    let framed = p.session.capture_state(&mut p.exported.host()).unwrap();
+    let payload = support::normal_machine(&framed, p.native.session().battery().len());
+    assert!(framed[payload] == checkpoint);
 
     for (key, value) in [
         ("retroflux_nes_palette", "reference"),
@@ -69,16 +68,16 @@ fn export_matches_native_through_configured_launch_live_changes_and_restore() {
     p.frame([0xf1, 0]);
     assert_eq!(p.exported.av.changes().len(), 2);
     p.check_display(224, 4.0 / 3.0, false);
-    assert_eq!(p.native.session().system_ram()[1], 0xf1);
+    assert_eq!(p.cpu_byte(1), 0xf1);
 
     // The snapshot predates every live change, but host choices are not state.
     p.native.restore_state(&checkpoint).unwrap();
     p.session
-        .restore_state(&mut p.exported.host(), &checkpoint)
+        .restore_state(&mut p.exported.host(), &framed)
         .unwrap();
     p.frame([0xf1, 0]);
     p.check_display(224, 4.0 / 3.0, false);
-    assert_eq!(p.native.session().system_ram()[1], 0xf1);
+    assert_eq!(p.cpu_byte(1), 0xf1);
 
     // Grow beyond the cropped mode again and keep the new settings on reset.
     for (key, value) in [

@@ -88,11 +88,11 @@ impl Registers {
         Some(Box::new(r))
     }
 
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn valid(&self, mapper: u16) -> bool {
         (0..=341).contains(&self.divider)
             && self.small.valid()
             && self.large.valid()
-            && self.sound.valid()
+            && self.sound.valid(mapper)
     }
 
     pub(super) fn mirroring(&self) -> Mirroring {

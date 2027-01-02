@@ -24,7 +24,7 @@ pub(super) struct Banks {
     // for the two pattern selects (9/10) or last fetch page (95/96/118);
     // 118 also keeps each CHR page's nametable bit in reload.
     reload: u8,
-    count: u8,
+    pub(super) count: u8,
     enabled: bool,
     pub(super) irq: bool,
 }

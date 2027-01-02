@@ -23,3 +23,31 @@ Start with an original program that writes known sprite bytes, selects an
 OAM address and reads them back with rendering disabled. Compare with
 pinned FCEUmm before testing reads during rendering. Follow up with
 buffered PPUDATA reads. Keep all three acceptance suites intact.
+
+## Cheat compatibility
+
+- [x] Compare [grouped writes and Game Genie](docs/quality.md#cheats) with
+  FCEUmm `fb919fb` on generated cartridges. The zero-page group agrees;
+  read substitution, overlapping codes and mixed groups differ by design.
+- [x] Verify [DMC open bus](tests/cheats.rs) on MMC5 with and without a
+  Game Genie substitution. The sample now drives the CPU data latch.
+
+## Open: raw cheat writes to cartridge memory
+
+- [ ] Qualify raw writes to `$6000–$7FFF` by mapper. The [cheat parser](src/cheats.rs)
+  currently rejects the entire entry, including groups. This window can expose
+  battery-backed RAM, protected RAM, ROM or mapper registers. It is not an
+  [internal RAM mirror](README.md#cheats).
+
+At `ee16f40`, the `shared-nes` syntax survey found 6,272 candidate entries
+out of 6,474 across 88 exact file matches. All **202 excluded entries**
+(161 single, 41 grouped) targeted this window. These are format counts,
+not failed gameplay tests. Recheck with SDK `state:cheats` and the same
+`cheats.libretro` snapshot
+`49fea458a9ec5597a0c173d281d739989be4f869ee9453860b6e111777f83d3f`.
+
+Before enabling writes, compare pinned FCEUmm behavior on original test
+cartridges. Verify bank selection, write protection, atomic group rejection
+and battery persistence across restore, disable and reload through both
+native and exported APIs. Rerun the survey and [frozen suites](suites/gameplay/README.md);
+document any mappings that remain unsupported.
